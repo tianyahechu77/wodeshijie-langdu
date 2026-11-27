@@ -1,0 +1,11 @@
+# Windows 10/11 专用（用到 Win32 GDI 截图与 Windows.Media.Ocr）
+edge-tts
+pygame
+rapidocr-onnxruntime
+onnxruntime
+numpy
+pillow
+winrt-Windows.Media.Ocr
+winrt-Windows.Globalization
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Storage.Streams

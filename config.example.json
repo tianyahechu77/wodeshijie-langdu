@@ -1,0 +1,43 @@
+{
+  "_说明": "复制本文件为 config.json 即可生效（程序热加载，改完保存就行）。region 为相对游戏窗口的比例（0~1）；位置不对就用 校准.bat 看实际画面再调。",
+  "region": {
+    "x1": 0.0,
+    "y1": 0.0,
+    "x2": 0.46,
+    "y2": 0.32
+  },
+  "left_margin_ratio": 0.10,
+  "ocr_backend": "auto",
+  "upscale": 2,
+  "scan_interval_ms": 400,
+  "ocr_min_interval_ms": 900,
+  "signature_diff_threshold": 25,
+  "bright_pixel_min": 80,
+  "foreground_only": true,
+  "game_exe": "Minecraft.Windows.exe",
+  "voice": "zh-CN-XiaoxiaoNeural",
+  "rate": "-5%",
+  "volume": "-25%",
+  "pitch": "+0Hz",
+  "min_utter_gap_ms": 250,
+  "dedup_seconds": 8,
+  "seen_ttl_seconds": 16,
+  "spam_window_seconds": 90,
+  "spam_max_times": 2,
+  "max_queue": 3,
+  "read_player_names": true,
+  "min_hanzi": 2,
+  "max_chars": 60,
+  "ignore_keywords": [
+    "服务器公告",
+    "网络延迟",
+    "检测到",
+    "禁止外挂",
+    "加群",
+    "充值",
+    "代练",
+    "出售外挂"
+  ],
+  "announce_start": true,
+  "log_debug": true
+}

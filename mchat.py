@@ -1,0 +1,1031 @@
+# -*- coding: utf-8 -*-
+"""
+网易我的世界（基岩版）聊天朗读工具 —— 核心程序
+
+设计要点：
+1. 零侵入：不注入游戏、不读游戏内存、不挂钩子、不弹窗、不抢前台，只做屏幕局部截图 + OCR。
+2. 跟随游戏：本进程常驻（开机自启），每 5 秒轻量检测一次游戏进程；游戏没开时几乎不耗 CPU。
+3. 只朗读汉字：OCR 出的文本只保留汉字（及少量停顿标点），英文/数字/符号/指令全部丢弃。
+4. 重复降频：同一条消息在窗口期内只读一次；刷屏消息超过阈值自动闭嘴；半截重复行跳过。
+5. 不影响游戏：进程与 OCR 线程都降到 BELOW_NORMAL 优先级；只在游戏前台时工作；
+   用「亮像素签名」做变化检测，画面没变化就不跑 OCR；OCR 触发最小间隔可配。
+
+用法：
+    python mchat.py            # 正常运行（被 pythonw 拉起时不弹控制台）
+    python mchat.py --status   # 打印一次环境自检
+    python mchat.py --say 你好   # 直接朗读一段文字（试听）
+    python mchat.py --sim "小明：在吗"  # 模拟一条聊天消息，走完过滤+去重+朗读全流程
+"""
+from __future__ import annotations
+
+import ctypes
+import io
+import json
+import logging
+import math
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import hashlib
+from ctypes import wintypes
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+CFG_PATH = BASE / "config.json"
+CACHE_DIR = BASE / "cache_voice"
+LOG_DIR = BASE / "logs"
+PID_FILE = BASE / "run.pid"
+
+# --------------------------------------------------------------------------------------
+# 默认配置
+# --------------------------------------------------------------------------------------
+DEFAULT_CONFIG = {
+    "_说明": "改完保存即可生效（程序会热加载）。region 为相对游戏窗口的比例：",
+    "region": {"x1": 0.0, "y1": 0.0, "x2": 0.46, "y2": 0.32},
+    "left_margin_ratio": 0.10,
+    "ocr_backend": "auto",          # auto / rapid / win
+    "upscale": 2,
+    "scan_interval_ms": 400,
+    "ocr_min_interval_ms": 900,
+    "signature_diff_threshold": 25,
+    "bright_pixel_min": 80,
+    "foreground_only": True,
+    "game_exe": "Minecraft.Windows.exe",
+    "voice": "zh-CN-XiaoxiaoNeural",
+    "rate": "-5%",
+    "volume": "-25%",
+    "pitch": "+0Hz",
+    "min_utter_gap_ms": 250,
+    "dedup_seconds": 8,
+    "seen_ttl_seconds": 16,
+    "spam_window_seconds": 90,
+    "spam_max_times": 2,
+    "max_queue": 3,
+    "read_player_names": True,  # 名字里的英文/数字照样读出来
+    "min_hanzi": 2,
+    "max_chars": 60,
+    "ignore_keywords": [
+        "服务器公告", "网络延迟", "检测到", "禁止外挂", "加群", "充值", "代练", "出售外挂"
+    ],
+    "announce_start": True,
+    "log_debug": True
+}
+
+
+def _deep_merge(base: dict, patch: dict) -> dict:
+    out = dict(base)
+    for k, v in (patch or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_config() -> dict:
+    if CFG_PATH.exists():
+        try:
+            cfg = json.loads(CFG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+    else:
+        cfg = {}
+    merged = _deep_merge(DEFAULT_CONFIG, cfg)
+    if not CFG_PATH.exists():
+        try:
+            CFG_PATH.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return merged
+
+
+# --------------------------------------------------------------------------------------
+# 日志
+# --------------------------------------------------------------------------------------
+_log = logging.getLogger("mchat")
+_log.setLevel(logging.INFO)
+
+
+def init_log(debug: bool):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if _log.handlers:
+        for h in list(_log.handlers):
+            _log.removeHandler(h)
+    fh = RotatingFileHandler(LOG_DIR / "mchat.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    _log.addHandler(fh)
+    _log.setLevel(logging.DEBUG if debug else logging.INFO)
+    if sys.stderr and sys.stderr.isatty():
+        sh = logging.StreamHandler()
+        sh.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        _log.addHandler(sh)
+
+
+# --------------------------------------------------------------------------------------
+# Win32 基础：DPI、优先级、进程/窗口枚举、屏幕截取
+# --------------------------------------------------------------------------------------
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+# 常规 API 原型
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetDC.restype = wintypes.HDC
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.GetCurrentThread.restype = wintypes.HANDLE
+kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+
+TH32CS_SNAPPROCESS = 0x00000002
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+THREAD_PRIORITY_BELOW_NORMAL = -1
+SRCCOPY = 0x00CC0020
+CAPTUREBLT = 0x40000000
+DIB_RGB_COLORS = 0
+
+
+def set_dpi_aware():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def lower_priority():
+    try:
+        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+    except Exception:
+        pass
+
+
+def lower_thread_priority():
+    try:
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)
+    except Exception:
+        pass
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+def find_game_pids(exe_name: str) -> list[int]:
+    pids = []
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return pids
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            if pe.szExeFile.lower() == exe_name.lower():
+                pids.append(int(pe.th32ProcessID))
+            ok = kernel32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        kernel32.CloseHandle(snap)
+    return pids
+
+
+def find_windows_of_pid(pid: int) -> list[tuple[int, wintypes.RECT]]:
+    """返回该进程所有可见窗口 (hwnd, rect)，按面积降序"""
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        p = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        if p.value != pid:
+            return True
+        r = wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            w, h = r.right - r.left, r.bottom - r.top
+            if w > 200 and h > 200:
+                found.append((int(hwnd), r))
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    found.sort(key=lambda t: (t[1].right - t[1].left) * (t[1].bottom - t[1].top), reverse=True)
+    return found
+
+
+def foreground_pid() -> int:
+    hwnd = user32.GetForegroundWindow()
+    p = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+    return int(p.value)
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", ctypes.c_long), ("biYPelsPerMeter", ctypes.c_long),
+        ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+
+gdi32.GetDIBits.restype = ctypes.c_int
+gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                            ctypes.c_void_p, ctypes.POINTER(_BITMAPINFO), wintypes.UINT]
+gdi32.BitBlt.restype = wintypes.BOOL
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+
+
+class ScreenGrabber:
+    """GDI BitBlt 截取屏幕局部区域（无边框全屏窗口也能正常抓到）"""
+
+    def __init__(self):
+        self._screen_dc = None
+        self._mem_dc = None
+        self._bmp = None
+        self._size = (0, 0)
+
+    def _ensure(self, w: int, h: int):
+        if self._screen_dc is None:
+            self._screen_dc = user32.GetDC(None)
+        if self._size != (w, h):
+            if self._bmp:
+                gdi32.DeleteObject(self._bmp)
+                self._bmp = None
+            if self._mem_dc is None:
+                self._mem_dc = gdi32.CreateCompatibleDC(self._screen_dc)
+            self._bmp = gdi32.CreateCompatibleBitmap(self._screen_dc, w, h)
+            gdi32.SelectObject(self._mem_dc, self._bmp)
+            self._size = (w, h)
+
+    def grab(self, x: int, y: int, w: int, h: int):
+        from PIL import Image
+        w, h = max(1, int(w)), max(1, int(h))
+        self._ensure(w, h)
+        if not gdi32.BitBlt(self._mem_dc, 0, 0, w, h, self._screen_dc, x, y, SRCCOPY | CAPTUREBLT):
+            return None
+        bi = _BITMAPINFO()
+        bi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bi.bmiHeader.biWidth = w
+        bi.bmiHeader.biHeight = -h
+        bi.bmiHeader.biPlanes = 1
+        bi.bmiHeader.biBitCount = 32
+        bi.bmiHeader.biCompression = 0  # BI_RGB
+        buf = (ctypes.c_ubyte * (w * h * 4))()
+        if not gdi32.GetDIBits(self._mem_dc, self._bmp, 0, h, buf, ctypes.byref(bi), DIB_RGB_COLORS):
+            return None
+        return Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1)
+
+
+# --------------------------------------------------------------------------------------
+# 文本清洗：只留汉字
+# --------------------------------------------------------------------------------------
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+_PAUSE = "，。！？、；"
+
+
+def clean_text(raw: str) -> str:
+    """把 OCR 结果压成「只含汉字 + 停顿标点」的朗读文本"""
+    if not raw:
+        return ""
+    s = raw.replace("\u3000", " ")
+    # 去掉 OCR 在汉字之间插入的空格
+    s = re.sub(r"(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])", "", s)
+    s = re.sub(r"\s+", " ", s)
+    s = s.replace(":", "，").replace("：", "，")
+    out = []
+    for ch in s:
+        if "\u4e00" <= ch <= "\u9fff" or ch in _PAUSE:
+            out.append(ch)
+    t = "".join(out)
+    t = re.sub(f"[{_PAUSE}]{{2,}}", "，", t).strip(_PAUSE)
+    return t
+
+
+def hanzi_count(t: str) -> int:
+    return len(_HAN.findall(t))
+
+
+def normalize_key(t: str) -> str:
+    """去重用的指纹：只留汉字"""
+    return "".join(_HAN.findall(t))
+
+
+# ---- 玩家名字：允许英文/数字，其余部分依旧只读汉字 ----
+_NAME_DECOR = re.compile(r"^[\[\(【（][^\]\)】）]{0,6}[\]\)】）]")
+_CHAT_COLON = re.compile(r"^([^:：]{1,20})[:：](.*)$")
+_KILL = re.compile(r"^([^\s]{1,20}?)被([^\s]{1,20}?)击败")
+_JOIN = re.compile(r"^([^\s]{1,20}?)(?:加入|加人|退出|退人)了游戏")
+_COMMON_SYS = (
+    "加入了游戏", "退出了游戏", "加入了", "退出了", "被", "击败", "死亡",
+    "离开了", "掉线", "被踢出", "上线", "下线"
+)
+
+
+def clean_name(s: str, maxlen: int = 20) -> str:
+    """名字保留汉字/字母/数字/下划线，去掉装饰符号"""
+    if not s:
+        return ""
+    t = "".join(ch for ch in s.strip() if ("\u4e00" <= ch <= "\u9fff") or ch.isalnum() or ch in "_-")
+    return t[:maxlen]
+
+
+def speak_text(raw: str, max_chars: int = 60) -> str:
+    """
+    把一行聊天转成朗读文本：
+      · 玩家名字（含英文/数字 ID）完整保留
+      · 消息正文仍然只保留汉字
+    支持形式：名字：内容 / [队伍] 名字：内容 / 名字加入了游戏 / A被B击败了 …
+    """
+    s = _NAME_DECOR.sub("", (raw or "").strip()).strip()
+    if not s:
+        return ""
+
+    # 1) 名字：内容
+    m = _CHAT_COLON.match(s)
+    if m:
+        nm, body = clean_name(m.group(1)), clean_text(m.group(2))
+        if nm and body:
+            return f"{nm}，{body}"[:max_chars]
+        return body or nm
+
+    # 2) A 被 B 击败了
+    m = _KILL.match(s)
+    if m:
+        a, b = clean_name(m.group(1)), clean_name(m.group(2))
+        if a and b:
+            return f"{a}被{b}击败了"[:max_chars]
+
+    # 3) A 加入/退出了游戏
+    m = _JOIN.match(s)
+    if m:
+        a = clean_name(m.group(1))
+        verb = "加入了游戏" if s[m.end(1):m.end(1) + 1] == "加" else "退出了游戏"
+        if a:
+            return f"{a}{verb}"[:max_chars]
+
+    # 4) 其它系统消息：开头若是玩家名（后面紧跟系统动词），名字整段保留
+    body = clean_text(s)
+    for kw in _COMMON_SYS:
+        idx = s.find(kw)
+        if 0 < idx <= 20:
+            nm = clean_name(s[:idx])
+            if nm:
+                return f"{nm}{body}"[:max_chars]
+    return body[:max_chars]
+
+
+# --------------------------------------------------------------------------------------
+# OCR 后端
+# --------------------------------------------------------------------------------------
+class OCR:
+    def __init__(self, backend: str = "auto"):
+        self.rapid = None
+        self.win = None
+        self.backend = None
+        os.environ.setdefault("OMP_NUM_THREADS", "2")
+        if backend in ("auto", "rapid"):
+            try:
+                from rapidocr_onnxruntime import RapidOCR  # noqa
+                self.rapid = RapidOCR()
+                self.backend = "rapid"
+            except Exception as e:
+                _log.warning("RapidOCR 不可用: %s", e)
+        if self.backend is None and backend in ("auto", "win"):
+            try:
+                from winrt.windows.media.ocr import OcrEngine
+                from winrt.windows.globalization import Language
+                eng = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
+                if eng is not None:
+                    self.win = eng
+                    self.backend = "win"
+            except Exception as e:
+                _log.warning("Windows OCR 不可用: %s", e)
+        _log.info("OCR 后端 = %s", self.backend)
+
+    # 统一输出：[(x1, y1, x2, y2, text), ...]
+    def read(self, img) -> list[tuple[float, float, float, float, str]]:
+        if self.backend == "rapid":
+            return self._rapid(img)
+        if self.backend == "win":
+            return self._win(img)
+        return []
+
+    # ---- RapidOCR ----
+    def _rapid(self, img):
+        import numpy as np
+        arr = np.array(img.convert("RGB"))[:, :, ::-1].copy()
+        res, _ = self.rapid(arr)
+        boxes = []
+        for item in (res or []):
+            box, text = item[0], item[1]
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            boxes.append((min(xs), min(ys), max(xs), max(ys), text))
+        return boxes
+
+    # ---- Windows 内置 OCR ----
+    def _win(self, img):
+        import asyncio
+        from winrt.windows.graphics.imaging import BitmapDecoder
+        from winrt.windows.storage.streams import InMemoryRandomAccessStream, DataWriter
+
+        async def run():
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, "PNG")
+            s = InMemoryRandomAccessStream()
+            w = DataWriter(s)
+            w.write_bytes(buf.getvalue())
+            await w.store_async()
+            w.detach_stream()
+            s.seek(0)
+            dec = await BitmapDecoder.create_async(s)
+            bmp = await dec.get_software_bitmap_async()
+            res = await self.win.recognize_async(bmp)
+            out = []
+            for ln in res.lines:
+                for wd in ln.words:
+                    r = wd.bounding_rect
+                    out.append((r.x, r.y, r.x + r.width, r.y + r.height, wd.text))
+            return out
+
+        try:
+            return asyncio.run(run())
+        except Exception as e:
+            _log.warning("Windows OCR 失败: %s", e)
+            return []
+
+
+Y_TOL = 0.75  # 同一行判定的纵向容差（相对行高）
+
+
+def group_lines(boxes, left_margin: float) -> list[tuple[float, str]]:
+    """把 OCR 的词/片段按行聚类，返回 [(行中心y, 文本)]，只保留左边距附近起头的行"""
+    items = [b for b in boxes if b[0] <= left_margin and b[4].strip()]
+    if not items:
+        return []
+    items.sort(key=lambda b: ((b[1] + b[3]) / 2.0, b[0]))
+    groups = []  # [{cy, n, items[]}]
+    for b in items:
+        h = max(b[3] - b[1], 6)
+        cy = (b[1] + b[3]) / 2.0
+        placed = False
+        for g in groups:
+            if abs(cy - g["cy"] / g["n"]) <= max(h * Y_TOL, 6.0):
+                g["items"].append(b)
+                g["cy"] += cy
+                g["n"] += 1
+                placed = True
+                break
+        if not placed:
+            groups.append({"cy": cy, "n": 1, "items": [b]})
+    out = []
+    for g in groups:
+        g["items"].sort(key=lambda b: b[0])
+        txt = "".join(i[4] for i in g["items"])
+        out.append((g["cy"] / g["n"], txt))
+    out.sort(key=lambda t: t[0])
+    return out
+
+
+# --------------------------------------------------------------------------------------
+# 语音合成与播放
+# --------------------------------------------------------------------------------------
+class Speaker(threading.Thread):
+    def __init__(self, cfg: dict):
+        super().__init__(daemon=True, name="Speaker")
+        self.cfg = cfg
+        self.q: queue.Queue = queue.Queue()
+        self.stop_flag = threading.Event()
+        self.edge_down_until = 0.0
+        self._mixer_ready = False
+        self._lock = threading.Lock()
+        self.last_play_end = 0.0
+
+    def enqueue(self, text: str) -> bool:
+        maxq = int(self.cfg.get("max_queue", 3))
+        while self.q.qsize() >= maxq:
+            try:
+                dropped = self.q.get_nowait()
+                _log.info("队列满，丢弃较早消息: %s", dropped)
+            except queue.Empty:
+                break
+        self.q.put(text)
+        return True
+
+    def say_now(self, text: str, block: bool = True):
+        self.q.put(text)
+
+    # ---------------- 线程主体 ----------------
+    def run(self):
+        lower_thread_priority()
+        try:
+            import pygame
+            pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=512)
+            self._mixer_ready = True
+        except Exception as e:
+            _log.error("音频设备初始化失败: %s", e)
+        while not self.stop_flag.is_set():
+            try:
+                text = self.q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                self._speak(text)
+            except Exception as e:
+                _log.error("朗读失败: %s", e)
+
+    def _speak(self, text: str):
+        if not text:
+            return
+        gap = float(self.cfg.get("min_utter_gap_ms", 250)) / 1000.0
+        since = time.time() - self.last_play_end
+        if since < gap:
+            time.sleep(gap - since)
+        audio = self._synth(text)
+        if audio is None:
+            return
+        self._play(audio)
+        self.last_play_end = time.time()
+
+    # ---------------- 合成 ----------------
+    def _cache_path(self, text: str) -> Path:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        key = f"{self.cfg['voice']}|{self.cfg['rate']}|{self.cfg['volume']}|{self.cfg['pitch']}|{text}"
+        h = hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
+        return CACHE_DIR / f"{h}.mp3"
+
+    def _TrimCache(self):
+        try:
+            files = sorted(CACHE_DIR.glob("*.mp3"), key=lambda p: p.stat().st_mtime)
+            while len(files) > 400:
+                p = files.pop(0)
+                p.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _synth(self, text: str):
+        path = self._cache_path(text)
+        if path.exists() and path.stat().st_size > 0:
+            return path
+        if time.time() >= self.edge_down_until:
+            try:
+                import asyncio
+                import edge_tts
+
+                async def go():
+                    c = edge_tts.Communicate(
+                        text, self.cfg["voice"], rate=self.cfg["rate"],
+                        volume=self.cfg["volume"], pitch=self.cfg["pitch"])
+                    await c.save(str(path))
+
+                asyncio.run(go())
+                if path.exists() and path.stat().st_size > 0:
+                    self._TrimCache()
+                    return path
+            except Exception as e:
+                _log.warning("edge-tts 合成失败（60 秒内改用系统语音）: %s", e)
+                self.edge_down_until = time.time() + 60
+        # 兜底：Windows 系统语音（直接合成 WAV）
+        return self._synth_sapi(text)
+
+    def _synth_sapi(self, text: str):
+        """离线兜底：System.Speech 合成 wav"""
+        wav = CACHE_DIR / (hashlib.sha1(("sapi|" + text).encode()).hexdigest()[:20] + ".wav")
+        if wav.exists() and wav.stat().st_size > 0:
+            return wav
+        script = (
+            "$ErrorActionPreference='Stop';"
+            "Add-Type -AssemblyName System.Speech;"
+            "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+            "$s.Rate=1;$s.Volume=100;"
+            f"$t=[IO.File]::ReadAllText('{str(BASE / '_tts_text.txt')}',[Text.Encoding]::UTF8);"
+            f"$s.SetOutputToWaveFile('{str(wav)}');$s.Speak($t);$s.Dispose()"
+        )
+        (BASE / "_tts_text.txt").write_text(text, encoding="utf-8")
+        try:
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                           creationflags=0x08000000, timeout=20, check=False)
+        except Exception as e:
+            _log.error("SAPI 兜底失败: %s", e)
+            return None
+        return wav if wav.exists() and wav.stat().st_size > 0 else None
+
+    # ---------------- 播放 ----------------
+    def _play(self, audio: Path):
+        if not self._mixer_ready:
+            # 没有音频设备时，交回系统播放器
+            try:
+                os.startfile(str(audio))
+                time.sleep(1.0)
+            except Exception as e:
+                _log.error("系统播放失败: %s", e)
+            return
+        import pygame
+        with self._lock:
+            pygame.mixer.music.load(str(audio))
+            pygame.mixer.music.play()
+            while pygame.mixer.music.get_busy() and not self.stop_flag.is_set():
+                time.sleep(0.05)
+
+
+# --------------------------------------------------------------------------------------
+# 主引擎
+# --------------------------------------------------------------------------------------
+class Engine:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.grabber = ScreenGrabber()
+        self._ocr = None
+        self._ocr_backend = cfg.get("ocr_backend", "auto")
+        self.speaker = Speaker(cfg)
+        self.speaker.start()
+        self.seen: dict[str, float] = {}
+        self.spoken: dict[str, float] = {}
+        self.spam: dict[str, list] = {}
+        self.last_sig = None
+        self.last_ocr_ts = 0.0
+        self.game_pid = 0
+        self.game_rect = None
+
+    # ---- OCR 引擎按需加载 / 释放（游戏不在时不吃内存）----
+    def ensure_ocr(self):
+        if self._ocr is None:
+            self._ocr = OCR(self._ocr_backend)
+        return self._ocr
+
+    def release_ocr(self):
+        if self._ocr is not None:
+            _log.info("游戏已退出较久，释放 OCR 引擎占用的内存")
+            self._ocr = None
+            import gc
+            gc.collect()
+
+    # ---- 游戏状态 ----
+    def refresh_game(self) -> bool:
+        pids = find_game_pids(self.cfg.get("game_exe", "Minecraft.Windows.exe"))
+        if not pids:
+            self.game_pid, self.game_rect = 0, None
+            return False
+        self.game_pid = pids[0]
+        wins = find_windows_of_pid(self.game_pid)
+        self.game_rect = wins[0][1] if wins else None
+        return self.game_rect is not None
+
+    def is_foreground(self) -> bool:
+        return foreground_pid() == self.game_pid
+
+    # ---- 计算截图区域（屏幕坐标）----
+    def crop_box(self):
+        r = self.game_rect
+        if r is None:
+            return None
+        sw = user32.GetSystemMetrics(0)
+        sh = user32.GetSystemMetrics(1)
+        gw, gh = r.right - r.left, r.bottom - r.top
+        reg = self.cfg["region"]
+        x1 = int(r.left + gw * float(reg["x1"]))
+        y1 = int(r.top + gh * float(reg["y1"]))
+        x2 = int(r.left + gw * float(reg["x2"]))
+        y2 = int(r.top + gh * float(reg["y2"]))
+        # 夹到屏幕内，避免抓到屏幕外导致黑边/失败
+        x1, x2 = max(0, x1), min(sw, x2)
+        y1, y2 = max(0, y1), min(sh, y2)
+        if x2 - x1 < 100 or y2 - y1 < 60:
+            return None
+        return x1, y1, x2 - x1, y2 - y1
+
+    # ---- 聊天文字信号：聊天字是「细的白色笔画」，用腐蚀差分把它和亮色地形区分开 ----
+    @staticmethod
+    def chat_signal(img):
+        """
+        返回 (签名bytes, 笔画像素数)
+        做法：取左边缘一条窄带 -> 近白掩膜 -> 3x3 腐蚀 -> 差分
+        只有 1~2 像素宽的白色笔画会在腐蚀后消失，大块亮色（沙子/云/岩浆）不会，因此
+        用差分像素数就能判断「这一带有像文字的东西」，且代价只有几毫秒。
+        """
+        from PIL import Image, ImageFilter, ImageChops
+        w, h = img.width, img.height
+        strip = img.crop((0, 0, int(w * 0.60), h)).convert("L")
+        mask = strip.point(lambda p: 255 if p >= 215 else 0)
+        eroded = mask.filter(ImageFilter.MinFilter(3))
+        thin = ImageChops.subtract(mask, eroded)
+        count = thin.histogram()[255]
+        small = thin.resize((48, 24), Image.BILINEAR)
+        sig = bytes(1 if p > 30 else 0 for p in small.getdata())
+        return sig, count
+
+    # ---- 单轮扫描 ----
+    def tick(self):
+        box = self.crop_box()
+        if box is None:
+            return
+        img = self.grabber.grab(*box)
+        if img is None:
+            return
+        now = time.time()
+        sig, thin = self.chat_signal(img)
+        diff = 999 if self.last_sig is None else sum(1 for a, b in zip(sig, self.last_sig) if a ^ b)
+        self.last_sig = sig
+        if thin < int(self.cfg.get("bright_pixel_min", 8)):
+            return  # 这一带没有像聊天文字的东西（聊天框不可见/已淡出）
+        if diff < int(self.cfg.get("signature_diff_threshold", 45)):
+            return
+        if (now - self.last_ocr_ts) * 1000 < float(self.cfg.get("ocr_min_interval_ms", 900)):
+            return
+        self.last_ocr_ts = now
+        # 放大提升小字识别率
+        up = int(self.cfg.get("upscale", 2))
+        if up > 1:
+            from PIL import Image
+            img2 = img.resize((img.width * up, img.height * up), Image.LANCZOS)
+        else:
+            img2 = img
+        boxes = self._ocr.read(img2) if self._ocr is not None else []
+        left_margin = img2.width * float(self.cfg.get("left_margin_ratio", 0.22))
+        lines = group_lines(boxes, left_margin)
+        if self.cfg.get("log_debug"):
+            for y, t in lines:
+                _log.debug("OCR 行 y=%.0f : %s", y, t)
+        # 从下往上（新的在最下面）依次处理
+        for _y, raw in reversed(lines):
+            self.handle_line(raw, from_ocr=True)
+
+    # ---- 一行文本的处理：清洗 → 忽略词 → 去重 → 刷屏抑制 → 入队 ----
+    def handle_line(self, raw: str, from_ocr: bool = True) -> str | None:
+        cfg = self.cfg
+        text = speak_text(raw, int(cfg.get("max_chars", 60))) if cfg.get("read_player_names", True) else clean_text(raw)
+        if not text:
+            return None
+        if hanzi_count(text) < int(cfg.get("min_hanzi", 2)):
+            if cfg.get("log_debug"):
+                _log.debug("跳过(汉字过少): %s", raw)
+            return None
+        maxc = int(cfg.get("max_chars", 60))
+        if len(text) > maxc:
+            text = text[:maxc]
+        for kw in cfg.get("ignore_keywords") or []:
+            if kw and kw in text:
+                if cfg.get("log_debug"):
+                    _log.debug("跳过(忽略词 %s): %s", kw, text)
+                return None
+        key = normalize_key(text)
+        now = time.time()
+        # 已展示过（同一帧里反复 OCR）
+        seen_ttl = float(cfg.get("seen_ttl_seconds", 16))
+        if from_ocr and self.seen.get(key, 0) > now - seen_ttl:
+            return None
+        self.seen[key] = now
+        # 重复朗读降频
+        dedup = float(cfg.get("dedup_seconds", 18))
+        if now - self.spoken.get(key, 0) < dedup:
+            if cfg.get("log_debug"):
+                _log.debug("跳过(重复): %s", text)
+            return None
+        # 近似重复：OCR 抖动导致字符个别不同，也和刚读过的内容高度相似则跳过
+        import difflib
+        for prev, ts in list(self.spoken.items()):
+            if now - ts > dedup or prev == key:
+                continue
+            if difflib.SequenceMatcher(None, prev, key).ratio() >= 0.85:
+                if cfg.get("log_debug"):
+                    _log.debug("跳过(近似重复 %.2f): %s ← %s",
+                               difflib.SequenceMatcher(None, prev, key).ratio(), text, prev)
+                return None
+        # 刷屏抑制
+        sw = float(cfg.get("spam_window_seconds", 90))
+        smax = int(cfg.get("spam_max_times", 2))
+        rec = self.spam.get(key)
+        if rec is None or now - rec[1] > sw:
+            rec = [0, now]
+        rec[0] += 1
+        self.spam[key] = rec
+        if rec[0] > smax:
+            if cfg.get("log_debug"):
+                _log.debug("跳过(刷屏 %d 次): %s", rec[0], text)
+            return None
+        self.spoken[key] = now
+        self._prune(now)
+        _log.info("朗读: %s", text)
+        self.speaker.enqueue(text)
+        return text
+
+    def _prune(self, now: float):
+        for d, ttl in ((self.seen, 60), (self.spoken, 120), (self.spam, 300)):
+            for k in [k for k, v in d.items() if (v if isinstance(v, float) else v[1]) < now - ttl]:
+                d.pop(k, None)
+
+
+# --------------------------------------------------------------------------------------
+# 入口
+# --------------------------------------------------------------------------------------
+def single_instance() -> bool:
+    name = "Local\\MCChatReader_Singleton"
+    h = kernel32.CreateMutexW(None, True, name)
+    if not h:
+        return True
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        return False
+    return True
+
+
+def run_daemon():
+    if not single_instance():
+        print("已有实例在运行，本次退出。")
+        return 0
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    cfg = load_config()
+    init_log(bool(cfg.get("log_debug")))
+    lower_priority()
+    _log.info("=== 启动 MC 聊天朗读 ===")
+    eng = Engine(cfg)
+
+    if cfg.get("announce_start"):
+        eng.speaker.enqueue("朗读服务已启动")
+
+    cfg_mtime = CFG_PATH.stat().st_mtime if CFG_PATH.exists() else 0
+    idle_sleep = 5.0
+    in_game = False
+    idle_since = 0.0
+    try:
+        while True:
+            # 配置热加载
+            try:
+                m = CFG_PATH.stat().st_mtime
+                if m != cfg_mtime:
+                    cfg_mtime = m
+                    newcfg = load_config()
+                    eng.cfg = newcfg
+                    eng.speaker.cfg = newcfg
+                    eng._ocr_backend = newcfg.get("ocr_backend", "auto")
+                    _log.info("配置已热加载")
+            except Exception:
+                pass
+
+            ok = eng.refresh_game()
+            if not ok:
+                if in_game:
+                    _log.info("游戏已退出，进入待机")
+                    in_game = False
+                    idle_since = time.time()
+                # 游戏退出 2 分钟后释放 OCR 引擎内存
+                if idle_since and time.time() - idle_since > 120 and eng._ocr is not None:
+                    eng.release_ocr()
+                    idle_since = time.time() + 3600
+                time.sleep(idle_sleep)
+                continue
+            idle_since = 0.0
+            if not in_game:
+                _log.info("检测到游戏进程 pid=%s，开始跟随", eng.game_pid)
+                in_game = True
+            # 预热 OCR 引擎（后台线程，避免第一条消息撞上模型加载）
+            if eng._ocr is None and not getattr(eng, "_preloading", False):
+                eng._preloading = True
+
+                def _preload():
+                    lower_thread_priority()
+                    try:
+                        eng.ensure_ocr()
+                        _log.info("OCR 引擎预热完成")
+                    except Exception as e:
+                        _log.error("预热 OCR 失败: %s", e)
+                    finally:
+                        eng._preloading = False
+
+                threading.Thread(target=_preload, daemon=True).start()
+            if cfg.get("foreground_only", True) and not eng.is_foreground():
+                time.sleep(0.8)
+                continue
+            eng.tick()
+            time.sleep(float(cfg.get("scan_interval_ms", 400)) / 1000.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        eng.speaker.stop_flag.set()
+        PID_FILE.unlink(missing_ok=True)
+        _log.info("已退出")
+    return 0
+
+
+def status():
+    cfg = load_config()
+    init_log(False)
+    print("配置文件:", CFG_PATH)
+    print("截图区域(比例):", cfg["region"])
+    eng = Engine.__new__(Engine)  # 不启动说话线程
+    eng.cfg = cfg
+    eng.grabber = ScreenGrabber()
+    eng._ocr = OCR(cfg.get("ocr_backend", "auto"))
+    pid = find_game_pids(cfg.get("game_exe"))
+    print("游戏进程:", pid or "未运行")
+    if pid:
+        wins = find_windows_of_pid(pid[0])
+        print("窗口:", [(w[0], (w[1].left, w[1].top, w[1].right, w[1].bottom)) for w in wins][:3])
+        eng.game_pid = pid[0]
+        eng.game_rect = wins[0][1] if wins else None
+        box = eng.crop_box()
+        print("实际截取区域:", box)
+        if box:
+            img = eng.grabber.grab(*box)
+            if img is not None:
+                img.resize((img.width * 2, img.height * 2)).save(BASE / "_status_crop.png")
+                lines = group_lines(eng._ocr.read(img.resize((img.width * 2, img.height * 2))), img.width * 2 * 0.22)
+                print("当前区域识别到 %d 行：" % len(lines))
+                for y, t in lines:
+                    print(f"  y={y:6.0f}  {t}  -> 朗读文本: {clean_text(t)}")
+    return 0
+
+
+def main():
+    set_dpi_aware()
+    args = sys.argv[1:]
+    if not args:
+        return run_daemon()
+    cmd = args[0]
+    cfg = load_config()
+    if cmd == "--status":
+        return status()
+    if cmd == "--say":
+        init_log(False)
+        sp = Speaker(cfg)
+        text = " ".join(args[1:])
+        audio = sp._synth(text)
+        if audio:
+            print("合成完成:", audio)
+            sp._mixer_ready = True
+            try:
+                import pygame
+                pygame.mixer.init()
+                sp._mixer_ready = True
+            except Exception as e:
+                print("播放器初始化失败:", e)
+            sp._play(audio)
+        return 0
+    if cmd == "--sim":
+        init_log(bool(cfg.get("log_debug")))
+        eng = Engine(cfg)
+        for raw in args[1:]:
+            r = eng.handle_line(raw, from_ocr=False)
+            print("输入:", raw, "-> 朗读:", r)
+        time.sleep(6)
+        return 0
+    print(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+
+
+
+
+
+
+
+
+
