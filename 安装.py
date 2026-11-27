@@ -27,7 +27,7 @@ def find_pythonw() -> str | None:
     pw = exe.with_name("pythonw.exe")
     if pw.exists():
         return str(pw)
-    # 2) 豆包运行时
+    # 2) 沙箱/便携运行时自带的 pythonw（例如豆包桌面端；没有就自动跳过，可删）
     import glob
     for d in glob.glob(os.path.expandvars(r"%LOCALAPPDATA%\Doubao\User Data\sandbox_runtime\bases\*\python\pythonw.exe")):
         if Path(d).exists():
