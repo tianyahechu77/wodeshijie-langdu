@@ -10,6 +10,7 @@ if not defined PYW (
   pause
   exit /b 1
 )
-start "" "%PYW%" "%~dp0mchat.py"
+start "" "%PYW%" "%~dp0朗读主程序.py"
 echo 已在后台启动（无窗口）。日志在 logs\mchat.log
 timeout /t 2 >nul
+

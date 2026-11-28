@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>我的世界聊天朗读 · 控制面板</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--line:#262b35;--txt:#e8ecf3;--dim:#9aa4b2;--ok:#30d158;--bad:#ff453a;--ac:#4c8dff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.55 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif}
+.wrap{max-width:760px;margin:0 auto;padding:18px 16px 40px}
+h1{font-size:20px;margin:6px 0 14px;font-weight:600}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin-bottom:12px}
+.card h2{font-size:14px;margin:0 0 10px;color:var(--dim);font-weight:600;letter-spacing:.5px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;background:#555;vertical-align:middle}
+.dot.on{background:var(--ok);box-shadow:0 0 8px rgba(48,209,88,.6)}
+.dot.off{background:var(--bad)}
+.btns{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+button{background:#22283a;color:var(--txt);border:1px solid #2f374b;border-radius:10px;padding:9px 16px;font-size:14px;cursor:pointer;transition:.15s}
+button:hover{background:#2a3247}
+button.primary{background:var(--ac);border-color:var(--ac);color:#fff}
+.slider{width:100%;margin:2px 0 0}
+.val{font-variant-numeric:tabular-nums;color:var(--ac);font-weight:600;min-width:62px;text-align:right}
+.sub{color:var(--dim);font-size:12.5px;margin-top:6px}
+.switch{position:relative;width:52px;height:28px;flex:0 0 auto}
+.switch input{display:none}
+.track{position:absolute;inset:0;background:#2c3342;border-radius:99px;transition:.2s}
+.knob{position:absolute;width:22px;height:22px;border-radius:50%;background:#8a93a6;top:3px;left:3px;transition:.2s}
+.switch input:checked+.track{background:rgba(48,209,88,.35)}
+.switch input:checked+.track .knob{left:27px;background:var(--ok)}
+.grid{display:grid;grid-template-columns:1fr 92px;gap:9px 12px;align-items:center}
+.grid label{color:var(--dim);font-size:13.5px}
+input[type=number]{width:92px;background:#11141b;border:1px solid #2b3242;border-radius:8px;color:var(--txt);padding:7px 8px;font-size:14px;text-align:right}
+.chk{display:flex;align-items:center;gap:9px;padding:7px 0;font-size:14px}
+input[type=checkbox]{width:18px;height:18px;accent-color:var(--ac)}
+pre{margin:0;padding:12px;background:#0b0d12;border:1px solid #232937;border-radius:10px;color:#8f9bab;font:12.5px/1.5 Consolas,monospace;max-height:220px;overflow:auto;white-space:pre-wrap}
+.toast{position:fixed;left:50%;bottom:22px;transform:translate(-50%,70px);background:#1f2937;border:1px solid #374151;padding:10px 18px;border-radius:10px;opacity:0;transition:.25s;font-size:13.5px}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.tag{font-size:12px;color:var(--dim);border:1px solid var(--line);padding:2px 8px;border-radius:99px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>我的世界聊天朗读 · 控制面板</h1>
+
+<div class="card">
+<h2>运行状态</h2>
+<div class="row"><span><span id="dotReader" class="dot"></span>朗读器</span><span id="txtReader" class="tag">检查中</span></div>
+<div class="row"><span><span id="dotGame" class="dot"></span>游戏</span><span id="txtGame" class="tag">检查中</span></div>
+<div class="row"><span><span id="dotFollow" class="dot"></span>跟随游戏启动</span><span id="txtFollow" class="tag">检查中</span></div>
+<div class="btns">
+<button class="primary" onclick="act('start')">启动朗读</button>
+<button onclick="act('stop')">停止朗读</button>
+<button onclick="say()">试听一句</button>
+<button onclick="loadLog()">刷新日志</button>
+</div>
+</div>
+
+<div class="card">
+<h2>跟随启动</h2>
+<div class="row"><span>游戏一启动就自动朗读（不随机开机启动）</span>
+<label class="switch"><input type="checkbox" id="followSw" onchange="toggleFollow(this)"><span class="track"><span class="knob"></span></span></label></div>
+<div class="sub">打开时会弹一次管理员授权，点“是”即可；装好后任何入口开游戏都会自动带上朗读。</div>
+</div>
+
+<div class="card">
+<h2>声音</h2>
+<div class="row"><span>音量</span><span class="val" id="volumeVal">-85%</span></div>
+<input class="slider" type="range" id="volume" min="-100" max="0" step="5" oninput="onVoice()">
+<div class="row" style="margin-top:10px"><span>语速</span><span class="val" id="rateVal">-5%</span></div>
+<input class="slider" type="range" id="rate" min="-40" max="40" step="5" oninput="onVoice()">
+<div class="row" style="margin-top:10px"><span>音调</span><span class="val" id="pitchVal">+0Hz</span></div>
+<input class="slider" type="range" id="pitch" min="-50" max="50" step="5" oninput="onVoice()">
+</div>
+
+<div class="card">
+<h2>朗读内容</h2>
+<label class="chk"><input type="checkbox" id="readNames" onchange="saveNow()">朗读聊天里的玩家名字</label>
+<label class="chk"><input type="checkbox" id="uiEnabled" onchange="saveNow()">朗读屏幕文字 / 装备与物品属性</label>
+<label class="chk"><input type="checkbox" id="uiAuto" onchange="saveNow()">自动读（不用按键，出现新文字就念）</label>
+<div class="sub">游戏里按 F9 可随时把整屏文字念一遍。</div>
+</div>
+
+<div class="card">
+<h2>时间参数</h2>
+<div class="grid">
+<label>扫描屏幕间隔（毫秒）</label><input type="number" id="scan_interval_ms" min="100" max="3000" step="50" onchange="saveNow()">
+<label>两次识别最短间隔（毫秒）</label><input type="number" id="ocr_min_interval_ms" min="200" max="5000" step="100" onchange="saveNow()">
+<label>同一句多久可再念（秒）</label><input type="number" id="dedup_seconds" min="1" max="120" step="1" onchange="saveNow()">
+<label>记住已念内容的时长（秒）</label><input type="number" id="seen_ttl_seconds" min="5" max="300" step="1" onchange="saveNow()">
+<label>刷屏判定窗口（秒）</label><input type="number" id="spam_window_seconds" min="10" max="600" step="10" onchange="saveNow()">
+<label>窗口内最多念几次</label><input type="number" id="spam_max_times" min="1" max="10" step="1" onchange="saveNow()">
+<label>排队朗读上限（句）</label><input type="number" id="max_queue" min="1" max="20" step="1" onchange="saveNow()">
+<label>屏幕文字扫描间隔（毫秒）</label><input type="number" id="ui_auto_interval_ms" min="500" max="10000" step="100" onchange="saveNow()">
+<label>屏幕同段多久可再念（秒）</label><input type="number" id="ui_dedup_seconds" min="5" max="600" step="5" onchange="saveNow()">
+<label>屏幕单次最多字数</label><input type="number" id="ui_max_chars" min="20" max="300" step="5" onchange="saveNow()">
+<label>没游戏多久自动退出（秒）</label><input type="number" id="exit_after_game_gone_seconds" min="10" max="3600" step="10" onchange="saveNow()">
+</div>
+</div>
+
+<div class="card">
+<h2>最近日志</h2>
+<pre id="log">加载中…</pre>
+</div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const 数值键=['scan_interval_ms','ocr_min_interval_ms','dedup_seconds','seen_ttl_seconds','spam_window_seconds','spam_max_times','max_queue','ui_auto_interval_ms','ui_dedup_seconds','ui_max_chars','exit_after_game_gone_seconds'];
+let 计时器=null, 已载入=false;
+
+function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),1800);}
+const 取整=(v,d)=>{const n=parseInt(v);return isNaN(n)?d:n;};
+
+function 设值(id,v){document.getElementById(id).value=v;}
+function 设开关(id,on){document.getElementById(id).checked=!!on;}
+function 点(id,on){const e=document.getElementById(id);if(e)e.className='dot '+(on?'on':'off');}
+function 文案(id,t){const e=document.getElementById(id);if(e)e.textContent=t;}
+
+function 应用(c){
+  设值('volume', 取整(String(c.volume||'-85%').replace('%',''),-85));
+  设值('rate', 取整(String(c.rate||'-5%').replace('%',''),-5));
+  设值('pitch', 取整(String(c.pitch||'+0Hz').replace('Hz','').replace('+',''),0));
+  设开关('readNames', c.read_player_names!==false);
+  设开关('uiEnabled', c.ui_enabled!==false);
+  设开关('uiAuto', c.ui_auto!==false);
+  数值键.forEach(k=>设值(k, c[k]));
+  刷新显示();
+  已载入=true;
+}
+
+function 刷新显示(){
+  const v=document.getElementById('volume').value;
+  const r=document.getElementById('rate').value;
+  const p=document.getElementById('pitch').value;
+  文案('volumeVal', v+'%');文案('rateVal', (r>0?'+':'')+r+'%');
+  文案('pitchVal', (p>0?'+':'')+p+'Hz');
+}
+
+function 收集(){
+  const o={volume:document.getElementById('volume').value+'%',rate:document.getElementById('rate').value+'%',pitch:(document.getElementById('pitch').value>0?'+':'')+document.getElementById('pitch').value+'Hz',
+    read_player_names:document.getElementById('readNames').checked,ui_enabled:document.getElementById('uiEnabled').checked,ui_auto:document.getElementById('uiAuto').checked};
+  数值键.forEach(k=>o[k]=取整(document.getElementById(k).value,0));
+  return o;
+}
+
+function onVoice(){刷新显示();saveNow();}
+
+function saveNow(){
+  if(!已载入)return;
+  clearTimeout(计时器);
+  计时器=setTimeout(async()=>{
+    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(收集())});
+    if(r.ok)toast('已保存，朗读器会自动生效');
+  },400);
+}
+
+async function act(a){
+  const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({act:a})});
+  const j=await r.json();toast(j.提示||'已执行');
+  setTimeout(refresh,900);
+}
+
+async function say(){
+  const 名=(document.getElementById('pitchVal').value);
+  const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({act:'say',text:'我是晓晓，现在开始朗读啦。'})});
+  const j=await r.json();toast(j.提示||'正在试听');
+}
+
+async function toggleFollow(el){
+  const on=el.checked;
+  const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({act:on?'follow_on':'follow_off'})});
+  const j=await r.json();toast(j.提示||'已提交');
+  setTimeout(refresh,1500);
+}
+
+async function loadLog(){
+  const r=await fetch('/api/state');const j=await r.json();
+  document.getElementById('log').textContent=j._日志||'（无）';
+}
+
+async function refresh(){
+  try{
+    const r=await fetch('/api/state');const j=await r.json();
+    if(!已载入)应用(j);
+    const s=j._状态||{};
+    点('dotReader',s.朗读器);文案('txtReader',s.朗读器?'运行中':'未运行');
+    点('dotGame',s.游戏);文案('txtGame',s.游戏?'运行中':'未运行');
+    点('dotFollow',s.跟随启动);文案('txtFollow',s.跟随启动?'已开启':'未开启');
+    document.getElementById('followSw').checked=!!s.跟随启动;
+  }catch(e){}
+}
+
+refresh();setInterval(refresh,2500);
+</script>
+</body>
+</html>
+

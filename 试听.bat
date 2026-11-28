@@ -6,5 +6,6 @@ if "%~1"=="" (
 ) else (
   set "TEXT=%~1"
 )
-python "%~dp0mchat.py" --say "%TEXT%"
+python "%~dp0朗读主程序.py" --say "%TEXT%"
 pause
+

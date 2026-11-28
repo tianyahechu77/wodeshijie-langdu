@@ -11,10 +11,10 @@
    用「亮像素签名」做变化检测，画面没变化就不跑 OCR；OCR 触发最小间隔可配。
 
 用法：
-    python mchat.py            # 正常运行（被 pythonw 拉起时不弹控制台）
-    python mchat.py --status   # 打印一次环境自检
-    python mchat.py --say 你好   # 直接朗读一段文字（试听）
-    python mchat.py --sim "小明：在吗"  # 模拟一条聊天消息，走完过滤+去重+朗读全流程
+    python 朗读主程序.py            # 正常运行（被 pythonw 拉起时不弹控制台）
+    python 朗读主程序.py --status   # 打印一次环境自检
+    python 朗读主程序.py --say 你好   # 直接朗读一段文字（试听）
+    python 朗读主程序.py --sim "小明：在吗"  # 模拟一条聊天消息，走完过滤+去重+朗读全流程
 """
 from __future__ import annotations
 
@@ -24,6 +24,10 @@ import json
 import logging
 import math
 import os
+
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')   # 限制 BLAS 线程，少抢 CPU/内存
+os.environ.setdefault('OMP_NUM_THREADS', '1')
+os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
 import queue
 import re
 import subprocess
@@ -75,7 +79,21 @@ DEFAULT_CONFIG = {
     ],
     "announce_start": True,
     "exit_after_game_gone_seconds": 180,
-    "log_debug": True
+    "log_debug": True,
+
+    # ---- 屏幕文字朗读（装备、物品属性、菜单等；给不识字的小孩用）----
+    "ui_enabled": True,
+    "ui_region": {"x1": 0.22, "y1": 0.08, "x2": 0.96, "y2": 0.97},
+    "ui_auto": True,               # 区域里出现新文字就自动念（悬浮看物品属性时很有用）
+    "ui_auto_interval_ms": 1600,
+    "ui_dedup_seconds": 45,
+    "ui_max_chars": 90,
+    "ui_hotkey": "F9",             # 按下可把整屏文字一次念出来
+    "ui_ignore_keywords": [
+        "首充", "资源刷新", "性能压力", "掉落物", "实体", "游玩的天数", "位置", "延迟",
+        "内存", "帧率", "在线", "公告", "商城", "地皮", "公会", "排行", "决斗", "菜单",
+        "材质", "主页", "Minecraft", "战力"
+    ]
 }
 
 
@@ -347,6 +365,27 @@ def clean_text(raw: str) -> str:
 
 def hanzi_count(t: str) -> int:
     return len(_HAN.findall(t))
+
+
+def clean_ui_text(raw: str, maxlen: int = 90) -> str:
+    """屏幕文字（物品/装备/属性）用：保留汉字、数字和 + % 这类符号。
+
+    例：「耐久 200/200」→「耐久 200 200」；「攻击力 +7」→「攻击力 +7」。
+    斜杠按停顿处理，避免 TTS 念出奇怪的读法。
+    """
+    if not raw:
+        return ""
+    s = raw.replace("\u3000", " ").replace("：", " ").replace(":", " ")
+    s = re.sub(r"(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])", "", s)
+    s = re.sub(r"\s+", " ", s)
+    out = []
+    for ch in s:
+        if "\u4e00" <= ch <= "\u9fff" or ch.isdigit() or ch in "+%":
+            out.append(ch)
+        elif ch in "/｜|":
+            out.append(" ")
+    t = re.sub(r"\s+", " ", "".join(out)).strip()
+    return t[:maxlen]
 
 
 def normalize_key(t: str) -> str:
@@ -724,6 +763,11 @@ class Engine:
         self.last_ocr_ts = 0.0
         self.game_pid = 0
         self.game_rect = None
+        # 屏幕文字（装备/属性/菜单）朗读状态
+        self.ui_sig = None
+        self.ui_last = 0.0
+        self.ui_last_ts = 0.0
+        self.ui_spoken: dict[str, float] = {}
 
     # ---- OCR 引擎按需加载 / 释放（游戏不在时不吃内存）----
     def ensure_ocr(self):
@@ -771,6 +815,123 @@ class Engine:
         if x2 - x1 < 100 or y2 - y1 < 60:
             return None
         return x1, y1, x2 - x1, y2 - y1
+
+    # ---- 通用：按比例取屏幕区域 ----
+    def region_box(self, reg: dict):
+        r = self.game_rect
+        if r is None or not reg:
+            return None
+        sw = user32.GetSystemMetrics(0)
+        sh = user32.GetSystemMetrics(1)
+        gw, gh = r.right - r.left, r.bottom - r.top
+        x1 = int(r.left + gw * float(reg.get("x1", 0.0)))
+        y1 = int(r.top + gh * float(reg.get("y1", 0.0)))
+        x2 = int(r.left + gw * float(reg.get("x2", 1.0)))
+        y2 = int(r.top + gh * float(reg.get("y2", 1.0)))
+        x1, x2 = max(0, x1), min(sw, x2)
+        y1, y2 = max(0, y1), min(sh, y2)
+        if x2 - x1 < 80 or y2 - y1 < 40:
+            return None
+        return x1, y1, x2 - x1, y2 - y1
+
+    # ---- 屏幕文字：OCR 一块区域，不限制左边距（整块都读）----
+    def ocr_box_lines(self, box):
+        if box is None or self._ocr is None:
+            return []
+        img = self.grabber.grab(*box)
+        if img is None:
+            return []
+        up = float(self.cfg.get("upscale", 2))
+        # 区域很大时不再放大：整屏/背包面板本身字就够大，放大反而拖慢且识别更差
+        if box[2] >= 900:
+            up = 1.0
+        if up > 1:
+            from PIL import Image
+            size = (int(img.width * up), int(img.height * up))
+            img2 = img.resize(size, Image.LANCZOS)
+        else:
+            img2 = img
+        boxes = self._ocr.read(img2)
+        return group_lines(boxes, img2.width * 1.05)
+
+    def handle_ui_line(self, raw: str, force: bool = False) -> str | None:
+        cfg = self.cfg
+        text = clean_ui_text(raw, int(cfg.get("ui_max_chars", 90)))
+        if not text or hanzi_count(text) < 1:
+            return None
+        for kw in cfg.get("ui_ignore_keywords") or []:
+            if kw and kw in text:
+                if cfg.get("log_debug"):
+                    _log.debug("跳过(界面忽略词 %s): %s", kw, text)
+                return None
+        key = normalize_key(text) + "|" + str(len(text))
+        now = time.time()
+        if not force and now - self.ui_spoken.get(key, 0) < float(cfg.get("ui_dedup_seconds", 45)):
+            if cfg.get("log_debug"):
+                _log.debug("跳过(界面重复): %s", text)
+            return None
+        self.ui_spoken[key] = now
+        for k in [k for k, v in self.ui_spoken.items() if v < now - 600]:
+            self.ui_spoken.pop(k, None)
+        _log.info("朗读(屏幕): %s", text)
+        self.speaker.enqueue(text)
+        return text
+
+    def tick_ui(self, now: float):
+        """背包/装备/菜单等界面文字：区域里出现新文字就念出来"""
+        cfg = self.cfg
+        if not cfg.get("ui_enabled", True):
+            return
+        if self._ocr is None:
+            return
+        if float(cfg.get("ui_auto_interval_ms", 1600)) / 1000.0 > now - self.ui_last:
+            return
+        self.ui_last = now
+        box = self.region_box(cfg.get("ui_region") or {})
+        if box is None:
+            return
+        img = self.grabber.grab(*box)
+        if img is None:
+            return
+        sig, thin = self.chat_signal(img)
+        diff = 999 if self.ui_sig is None else sum(1 for a, b in zip(sig, self.ui_sig) if a ^ b)
+        self.ui_sig = sig
+        if thin < int(cfg.get("bright_pixel_min", 80)):
+            return
+        if diff < int(cfg.get("ui_diff_threshold", 18)):
+            return
+        if (now - self.ui_last_ts) * 1000 < float(cfg.get("ui_min_interval_ms", 1200)):
+            return
+        self.ui_last_ts = now
+        for _y, raw in self.ocr_box_lines(box):
+            self.handle_ui_line(raw)
+
+    def read_all_screen(self):
+        """热键：把整屏能看到的文字一次念出来（给不识字的小孩）"""
+        if self.game_rect is None:
+            self.refresh_game()
+        if self.game_rect is None:
+            return
+        if self._ocr is None:
+            try:
+                self.ensure_ocr()
+            except Exception:
+                return
+        lines = self.ocr_box_lines(self.region_box({"x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0}))
+        texts = []
+        for _y, raw in lines:
+            t = clean_ui_text(raw)
+            if not t or hanzi_count(t) < 1:
+                continue
+            if any(kw and kw in t for kw in (self.cfg.get("ui_ignore_keywords") or [])):
+                continue
+            texts.append(t)
+        if not texts:
+            self.speaker.enqueue("屏幕上没有找到能读的字")
+            return
+        joined = "，".join(texts)[:240]
+        _log.info("朗读(整屏): %s", joined)
+        self.speaker.enqueue(joined)
 
     # ---- 聊天文字信号：聊天字是「细的白色笔画」，用腐蚀差分把它和亮色地形区分开 ----
     @staticmethod
@@ -906,6 +1067,31 @@ def single_instance() -> bool:
     return True
 
 
+VK_MAP = {"F7": 0x76, "F8": 0x77, "F9": 0x78, "F10": 0x79, "F11": 0x7A, "F12": 0x7B}
+
+
+def hotkey_loop(eng: "Engine", vk: int):
+    """监听热键（默认 F9）：按一下就把整屏文字念一遍。
+
+    只用 GetAsyncKeyState 轮询，不装键盘钩子、不注入，游戏检测不到。
+    """
+    try:
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    except Exception:
+        pass
+    was_down = False
+    while True:
+        try:
+            down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
+            if down and not was_down:
+                threading.Thread(target=eng.read_all_screen, daemon=True).start()
+            was_down = down
+        except Exception:
+            pass
+        time.sleep(0.1)
+
+
 def run_daemon():
     if not single_instance():
         print("已有实例在运行，本次退出。")
@@ -919,6 +1105,11 @@ def run_daemon():
 
     if cfg.get("announce_start"):
         eng.speaker.enqueue("朗读服务已启动")
+
+    vk = VK_MAP.get(str(cfg.get("ui_hotkey", "F9")).upper())
+    if cfg.get("ui_enabled", True) and vk:
+        threading.Thread(target=hotkey_loop, args=(eng, vk), daemon=True).start()
+        _log.info("热键已启用：按 %s 念整屏文字", cfg.get("ui_hotkey", "F9"))
 
     cfg_mtime = CFG_PATH.stat().st_mtime if CFG_PATH.exists() else 0
     idle_sleep = 5.0
@@ -981,6 +1172,10 @@ def run_daemon():
                 time.sleep(0.8)
                 continue
             eng.tick()
+            try:
+                eng.tick_ui(time.time())
+            except Exception as e:
+                _log.debug("界面朗读出错: %s", e)
             time.sleep(float(cfg.get("scan_interval_ms", 400)) / 1000.0)
     except KeyboardInterrupt:
         pass
@@ -1038,6 +1233,21 @@ def main():
             print("合成完成:", audio)
             sp._play(audio)      # _play 内部按需开设备、播完释放
         return 0
+    if cmd == "--screen":
+        init_log(bool(cfg.get("log_debug")))
+        eng = Engine(cfg)
+        eng.refresh_game()
+        if eng.game_rect is None:
+            print("没检测到游戏窗口")
+            return 1
+        eng.ensure_ocr()
+        lines = eng.ocr_box_lines(eng.region_box({"x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0}))
+        print("识别到 %d 行：" % len(lines))
+        for _y, t in lines:
+            print("  ", t, "->", clean_ui_text(t))
+        eng.read_all_screen()
+        time.sleep(10)
+        return 0
     if cmd == "--sim":
         init_log(bool(cfg.get("log_debug")))
         eng = Engine(cfg)
@@ -1052,6 +1262,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
 
 

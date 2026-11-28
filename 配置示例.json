@@ -6,7 +6,7 @@
     "x2": 0.46,
     "y2": 0.32
   },
-  "left_margin_ratio": 0.10,
+  "left_margin_ratio": 0.1,
   "ocr_backend": "auto",
   "upscale": 2,
   "scan_interval_ms": 400,
@@ -38,10 +38,13 @@
     "出售外挂"
   ],
   "announce_start": true,
-    "exit_after_game_gone_seconds": 300,
-  "log_debug": true
+  "exit_after_game_gone_seconds": 300,
+  "log_debug": true,
+  "ui_enabled": true,
+  "ui_auto": true,
+  "ui_auto_interval_ms": 1600,
+  "ui_dedup_seconds": 45,
+  "ui_max_chars": 90,
+  "ui_hotkey": "F9",
+  "read_player_names": true
 }
-
-
-
-

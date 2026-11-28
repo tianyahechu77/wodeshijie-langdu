@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-MCHAT = BASE / "mchat.py"
+MCHAT = BASE / "朗读主程序.py"
 VBS = BASE / "跟游戏启动.vbs"
 RUNTIME = BASE / "runtime_path.txt"
 CFG = BASE / "config.json"
@@ -47,6 +47,9 @@ def game_path():
 
 
 def find_pythonw():
+    venv_pyw = BASE / ".venv" / "Scripts" / "pythonw.exe"
+    if venv_pyw.exists():
+        return str(venv_pyw)
     if RUNTIME.exists():
         p = RUNTIME.read_text(encoding="utf-8", errors="ignore").strip()
         if p and Path(p).exists():
@@ -149,3 +152,5 @@ def check():
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
     {"install": install, "uninstall": uninstall, "check": check}.get(cmd, check)()
+
+
