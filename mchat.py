@@ -74,6 +74,7 @@ DEFAULT_CONFIG = {
         "服务器公告", "网络延迟", "检测到", "禁止外挂", "加群", "充值", "代练", "出售外挂"
     ],
     "announce_start": True,
+    "exit_after_game_gone_seconds": 180,
     "log_debug": True
 }
 
@@ -540,7 +541,8 @@ class Speaker(threading.Thread):
         self.q: queue.Queue = queue.Queue()
         self.stop_flag = threading.Event()
         self.edge_down_until = 0.0
-        self._mixer_ready = False
+        self._mixer_ready = False      # 音频输出当前是否已打开（只在播放期间为 True）
+        self._mixer_failed = False     # 设备不可用时置位，避免每次朗读都重试
         self._lock = threading.Lock()
         self.last_play_end = 0.0
 
@@ -561,12 +563,8 @@ class Speaker(threading.Thread):
     # ---------------- 线程主体 ----------------
     def run(self):
         lower_thread_priority()
-        try:
-            import pygame
-            pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=512)
-            self._mixer_ready = True
-        except Exception as e:
-            _log.error("音频设备初始化失败: %s", e)
+        # 注意：音频输出不在这里初始化。常驻打开的输出流会让声卡驱动一直申请
+        # SYSTEM 电源请求，系统因此永不进入睡眠；改为播放时才开、播完即释放。
         while not self.stop_flag.is_set():
             try:
                 text = self.q.get(timeout=0.5)
@@ -576,6 +574,39 @@ class Speaker(threading.Thread):
                 self._speak(text)
             except Exception as e:
                 _log.error("朗读失败: %s", e)
+
+    # ---------------- 音频设备：按需打开 / 播完释放 ----------------
+    def _ensure_mixer(self) -> bool:
+        if self._mixer_ready:
+            return True
+        if self._mixer_failed:
+            return False
+        try:
+            import pygame
+            pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=512)
+            self._mixer_ready = True
+            return True
+        except Exception as e:
+            _log.error("音频设备初始化失败: %s", e)
+            self._mixer_failed = True
+            return False
+
+    def _release_mixer(self):
+        """关闭输出流，交还音频设备（否则会一直挡住系统睡眠）"""
+        if not self._mixer_ready:
+            return
+        try:
+            import pygame
+            try:
+                if hasattr(pygame.mixer.music, "unload"):
+                    pygame.mixer.music.unload()
+            except Exception:
+                pass
+            pygame.mixer.quit()
+        except Exception as e:
+            _log.warning("释放音频设备失败: %s", e)
+        finally:
+            self._mixer_ready = False
 
     def _speak(self, text: str):
         if not text:
@@ -655,7 +686,7 @@ class Speaker(threading.Thread):
 
     # ---------------- 播放 ----------------
     def _play(self, audio: Path):
-        if not self._mixer_ready:
+        if not self._ensure_mixer():
             # 没有音频设备时，交回系统播放器
             try:
                 os.startfile(str(audio))
@@ -665,10 +696,14 @@ class Speaker(threading.Thread):
             return
         import pygame
         with self._lock:
-            pygame.mixer.music.load(str(audio))
-            pygame.mixer.music.play()
-            while pygame.mixer.music.get_busy() and not self.stop_flag.is_set():
-                time.sleep(0.05)
+            try:
+                pygame.mixer.music.load(str(audio))
+                pygame.mixer.music.play()
+                while pygame.mixer.music.get_busy() and not self.stop_flag.is_set():
+                    time.sleep(0.05)
+            finally:
+                # 播完必须释放：常驻输出流会让驱动持续申请电源请求，系统因此不睡眠
+                self._release_mixer()
 
 
 # --------------------------------------------------------------------------------------
@@ -889,6 +924,7 @@ def run_daemon():
     idle_sleep = 5.0
     in_game = False
     idle_since = 0.0
+    gone_since = time.time()
     try:
         while True:
             # 配置热加载
@@ -910,6 +946,11 @@ def run_daemon():
                     _log.info("游戏已退出，进入待机")
                     in_game = False
                     idle_since = time.time()
+                # 长时间见不到游戏就自行退出：平时不占任何资源，下次开游戏再起
+                limit = float(eng.cfg.get("exit_after_game_gone_seconds", 180))
+                if time.time() - gone_since > limit:
+                    _log.info("已经 %d 秒没见到游戏，自动退出", int(time.time() - gone_since))
+                    break
                 # 游戏退出 2 分钟后释放 OCR 引擎内存
                 if idle_since and time.time() - idle_since > 120 and eng._ocr is not None:
                     eng.release_ocr()
@@ -917,6 +958,7 @@ def run_daemon():
                 time.sleep(idle_sleep)
                 continue
             idle_since = 0.0
+            gone_since = time.time()
             if not in_game:
                 _log.info("检测到游戏进程 pid=%s，开始跟随", eng.game_pid)
                 in_game = True
@@ -994,14 +1036,7 @@ def main():
         audio = sp._synth(text)
         if audio:
             print("合成完成:", audio)
-            sp._mixer_ready = True
-            try:
-                import pygame
-                pygame.mixer.init()
-                sp._mixer_ready = True
-            except Exception as e:
-                print("播放器初始化失败:", e)
-            sp._play(audio)
+            sp._play(audio)      # _play 内部按需开设备、播完释放
         return 0
     if cmd == "--sim":
         init_log(bool(cfg.get("log_debug")))
@@ -1017,6 +1052,9 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+
 
 
 

@@ -40,8 +40,7 @@ def main():
     if not eng.refresh_game():
         print("游戏没在运行。")
         return 1
-    sw = mchat.user32.GetSystemMetrics(0)
-    sh = mchat.user32.GetSystemMetrics(1)
+    sw, sh = 1920, 1080
     r = eng.game_rect
     gw, gh = r.right - r.left, r.bottom - r.top
 

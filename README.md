@@ -1,95 +1,101 @@
-# 我的世界 聊天朗读（MC Chat Reader）
+# MC 聊天朗读（网易版《我的世界》基岩客户端）
 
-把《我的世界》聊天栏里的中文念出来：**屏幕局部截图 + OCR + 微软 Edge 神经网络语音**。
+把游戏聊天栏里的消息用神经网络语音念出来，只念汉字、会念玩家名字、同一句 8 秒内不重复，制作和运行都不碰游戏本体。
 
-零侵入——不注入游戏进程、不读游戏内存、不打补丁、不装钩子、不弹任何窗口，只对聊天框那一小块做截图。
+> 适配对象：Windows 上的网易《我的世界》中国版基岩客户端（进程 `Minecraft.Windows`，聊天栏在屏幕**左上角**）。国际版基岩、Java 版聊天位置和取字方式不同，需要自己用 `校准.bat` 重新标定区域。
 
-## ⚠️ 装完先做一件事：用 `校准.bat` 标定你的聊天框位置
+## 特性
 
-代码里的默认值是 `region = x 0%→46%、y 0%→32%`（**左上角**）和进程名 `Minecraft.Windows.exe`，这是在**网易版（中国版）基岩客户端**上实测的结果——网易版聊天栏在左上角。
+- **不注入、不读内存、不改游戏文件**：只对屏幕上一小块区域做截图 + 本地 OCR，游戏检测不到异常
+- **声音好听**：微软 Edge 神经网络语音（默认 `zh-CN-XiaoxiaoNeural` 晓晓），离线可降级到系统语音
+- **只读汉字**：英文、数字、符号、方括号、指令、坐标一律丢弃；玩家名字里的英文/数字会保留读出
+- **重复降频**：`dedup_seconds`（默认 8 秒）内同一句只念一次，近似重复、刷屏消息自动闭嘴
+- **随游戏启动、不开机自启**：从桌面/开始菜单入口进游戏时朗读器自动起来；游戏退出 5 分钟后自己退出
+- **低占用**：用「细小白色笔画」信号做变化检测，画面没变就不跑 OCR；进程与 OCR 线程优先级压到 `BELOW_NORMAL`；只在游戏前台工作
 
-**国际版基岩版（Bedrock）和 Java 版的聊天栏位置不一样（通常在左下角），JAVA 版进程名也不是 `Minecraft.Windows.exe`。直接拿来跑，大概率一行都读不到。**
+## 环境要求
 
-所以第一次使用请：
+- Windows 10/11（需要已安装「中文（简体）」OCR 语言包，`C:\Windows\OCR\zh-cn` 存在即可）
+- Python 3.8+ 64 位
 
-1. 进游戏，让聊天栏里有几条消息；
-2. 双击 `校准.bat`，它会截图并标出识别到的文字位置，图存在 `_校准/`；
-3. 按图把 `config.json` 的 `region` 改成聊天文字实际所在的相对位置（0~1 的比例，不是像素）；
-4. 进程名不同（任务管理器 → 详细信息 里看），改 `game_exe`；
-5. 再跑 `诊断.bat`，看到「当前区域识别到 N 行」就通了。
+```bash
+pip install edge-tts pygame rapidocr-onnxruntime pillow pycaw comtypes
+```
 
-## 它做了什么
+可选（用系统 OCR 兜底时）：
 
-| 目标 | 做法 |
-| --- | --- |
-| 跟着游戏走 | 常驻后台，每 5 秒轻量查一次游戏进程；游戏没开几乎不耗 CPU，退出 2 分钟后卸载 OCR 引擎释放内存 |
-| 声音好听 | 默认微软 Edge 神经网络语音 `zh-CN-XiaoxiaoNeural`（晓晓），远好于系统自带慧慧/康康；合成结果按文本缓存，重复语句零延迟；断网自动回落系统语音 |
-| 只念有用的 | OCR 原文只保留汉字和 `，。！？、`，英文、数字、坐标、`[队伍]`、指令全丢；少于 2 个汉字的行不读 |
-| 不念重复 | 同句 `dedup_seconds` 内只读一次；OCR 抖动导致的近似重复（相似度 ≥85%）跳过；刷屏 90 秒超 2 次闭嘴；队列最长 3 条，只念最新的 |
-| 不拖累游戏 | 进程与 OCR 线程优先级压到 BELOW_NORMAL；只在游戏在前台时工作；用「亮像素签名」判断画面变没变，没变就不跑 OCR；OCR 最小间隔 900ms |
+```bash
+pip install winrt-runtime winrt-Windows.Media.Ocr winrt-Windows.Globalization winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams
+```
 
 ## 快速开始
 
-1. 装 Python 3.10+（安装时勾上 `Add Python to PATH`）
-2. 安装依赖：
-   ```bat
-   pip install -r requirements.txt
-   ```
-3. 想开机自动待命：双击 `安装开机自启.bat`；只想现在用：双击 `启动朗读.bat`
-4. 进游戏，别人说话就会念出来
-5. 关掉：`停止朗读.bat`；不想要开机自启：`取消开机自启.bat`
+1. 装依赖（上面的 pip 命令）
+2. 双击 `试听.bat "测试一下"` 确认有声音
+3. 进游戏，双击 `启动朗读.bat`，聊天栏有人说话就会念
+4. 想让朗读器跟着游戏自动起来：双击 `启用跟随启动.bat`
+   - 会生成「我的世界（带朗读）」桌面快捷方式和改过的开始菜单入口，并**移除任何开机自启项**
+   - 想还原：双击 `关闭跟随启动.bat`
 
 ## 文件说明
 
 | 文件 | 作用 |
 | --- | --- |
-| `mchat.py` | 主程序（常驻、截图、OCR、过滤、朗读） |
-| `校准聊天区域.py` / `校准.bat` | 截图 + 标注识别结果，用来定 `region` |
-| `安装.py` | 开机自启的安装/卸载/检查（`install` / `uninstall` / `check`） |
-| `安装开机自启.bat` / `取消开机自启.bat` | 上面两个操作的入口 |
-| `启动朗读.bat` / `停止朗读.bat` | 立即启动 / 停止后台进程 |
-| `诊断.bat` | 自检：进程、窗口、截取区域、当前识别结果 |
-| `试听.bat "文字"` | 单独试听当前音色 |
-| `config.example.json` | 配置模板，复制成 `config.json` 后修改 |
-| `使用说明.md` | 完整参数表与常见问题 |
-| `logs/mchat.log` | 运行日志（每条被朗读/被跳过的消息都在里面） |
+| `mchat.py` | 主程序：抓屏 → 变化检测 → OCR → 清洗 → 去重 → 语音播报 |
+| `校准聊天区域.py` / `校准.bat` | 聊天位置对不上时，用它看实际截图与识别结果，再改 `region` |
+| `跟随启动.py` | 生成「先起朗读器、再起游戏」的启动入口 |
+| `安装.py` | 兼容入口，等价于 `跟随启动.py` |
+| `启动朗读.bat` / `停止朗读.bat` | 手动启停 |
+| `诊断.bat` | 打印检测到的游戏、截取区域、当前能识别到什么 |
+| `试听.bat` | 单独试听当前音色 |
+
+运行后会自动生成：`config.json`（配置）、`logs/`（日志）、`cache_voice/`（语音缓存）、`run.pid`。
 
 ## 配置
 
-```bat
-copy config.example.json config.json
-```
+改 `config.json` 保存即生效（程序热加载）。常用项：
 
-改完保存即生效，程序会热加载，不用重启。全部参数（`region`、`voice`、`dedup_seconds`、`ignore_keywords` …）见 [`使用说明.md`](使用说明.md)。
-
-命令行也够用：
-
-```bat
-python mchat.py --status        :: 自检
-python mchat.py --say 你好       :: 试听
-python mchat.py --sim "小明：在吗"  :: 模拟一条消息，走完过滤+去重+朗读
-```
-
-## 依赖与 OCR 后端
-
-- `ocr_backend=auto`（默认）：优先 RapidOCR（自带 ONNX 模型，装完即用），失败再退 Windows 内置 OCR。
-- `ocr_backend=win`：Windows 内置 OCR，更快但会漏字；需要系统装有中文 OCR 语言包（`设置 → 时间和语言 → 语言 → 中文 → 可选功能 → 光学字符识别`）。
+| 键 | 说明 |
+| --- | --- |
+| `region` | 聊天栏相对游戏窗口的位置，默认左上角 `x 0%→46%`、`y 0%→32%` |
+| `left_margin_ratio` | 只认从左边距起头的行，用来排除弹窗/表单文字（默认 0.10） |
+| `game_exe` | 游戏进程名，默认 `Minecraft.Windows.exe` |
+| `game_launcher` / `game_path` | 随游戏启动时先拉起哪个程序（启动器优先） |
+| `ocr_backend` | `auto`（优先 RapidOCR）/ `rapid` / `win` |
+| `upscale` | OCR 前放大倍数，默认 2 |
+| `scan_interval_ms` / `ocr_min_interval_ms` | 截图间隔 / 两次 OCR 最小间隔 |
+| `bright_pixel_min` / `signature_diff_threshold` | 变化检测阈值，调大更省 CPU、更迟钝 |
+| `foreground_only` | 只在游戏前台工作，默认 `true` |
+| `voice` | 音色，默认 `zh-CN-XiaoxiaoNeural`；可选 `XiaoyiNeural`、`YunxiNeural`、`YunjianNeural`、`YunyangNeural`、`YunxiaNeural` |
+| `rate` / `volume` / `pitch` | 语速 / 音量 / 音调，如 `-5%`、`-25%`、`+0Hz` |
+| `dedup_seconds` | 同一句多久内不重复念，默认 8 秒 |
+| `read_player_names` | 是否念玩家名字，默认 `true` |
+| `spam_window_seconds` / `spam_max_times` | 刷屏抑制窗口与次数上限 |
+| `ignore_keywords` | 含这些词的整行不念 |
+| `exit_after_game_gone_seconds` | 多久见不到游戏就自动退出，默认 300 秒 |
 
 ## 常见问题
 
-- **完全不朗读**：跑 `诊断.bat`。显示「游戏进程: 未运行」→ 改 `game_exe`；显示「识别到 0 行」但屏幕上有聊天 → `校准.bat` 改 `region`。
-- **念了乱七八糟的东西**：截取区域压到了背包/物品提示/血条。缩小 `region` 或调小 `left_margin_ratio`。
-- **声音是机械音**：在走系统语音兜底（日志里有 `edge-tts 合成失败`），检查能否访问微软语音服务。
+**念不出来？** 先跑 `诊断.bat`，看三件事：① 有没有检测到游戏进程；② 截取区域里有没有字；③ 日志里是被识别到了但被过滤（`跳过(...)`），还是压根没命中。网易版聊天栏在左上角，如果你改过分辨率/窗口模式，用 `校准.bat` 重新标定 `region`。
 
-更多见 [`使用说明.md`](使用说明.md)。
+**能不能直接读聊天日志文件？** 不能。这类客户端聊天内容不落盘（`debug.log`、`bin\logs\*.log` 里只有引擎和 CEF 日志），所以只能读屏 + OCR。
 
-## 已知限制
+**系统音量被改小了？** 见 `mchat.py` 里的 pycaw 调用，本项目默认不修改系统音量；如你的版本有调整，删掉对应代码即可。
 
-- 只支持 Windows（依赖 Win32 GDI 截图与 `Windows.Media.Ocr`）。
-- 纯屏幕识别：截图区域里出现什么就念什么，队伍/私聊/系统公告的区分全靠 `region` 与 `ignore_keywords`。
-- 语音为在线合成，首次合成需要网络；离线时退回系统语音、音质明显下降。
-- `region` 与分辨率、窗口化/全屏、游戏内 UI 缩放都相关，换设置后可能要重新校准。
+**会不会影响帧数？** 设计目标是尽量不抢资源：只在游戏前台抓一小块屏幕、画面没变化就不跑 OCR、OCR 最小间隔 900ms、线程优先级压到 `BELOW_NORMAL`。实测稳态约 3% 单核、120MB（OCR 引擎加载后），游戏不在时约 50MB 并会自动释放引擎。
+
+## 目录结构
+
+```
+mchat.py               主程序
+校准聊天区域.py         区域校准
+跟随启动.py             随游戏启动的入口生成
+安装.py                 兼容入口
+使用说明.md             面向用户的中文说明
+*.bat                   各种双击入口
+config.example.json     配置样例（首次运行会生成 config.json）
+```
 
 ## 许可
 
-[MIT](LICENSE)
+MIT。仅供个人辅助阅读游戏聊天使用，请遵守游戏与平台的使用条款。

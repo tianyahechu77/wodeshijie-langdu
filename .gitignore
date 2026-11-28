@@ -1,23 +1,11 @@
-# ---- 运行期产物（本地生成，不入库）----
+config.json
+跟游戏启动.vbs
+runtime_path.txt
+run.pid
 logs/
 cache_voice/
 _校准/
-run.pid
-runtime_path.txt
-_status_crop.png
-
-# ---- 本机实测配置（只发 config.example.json）----
-config.json
-
-# ---- Python ----
 __pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
-
-# ---- 编辑器 / 系统 ----
-.vscode/
-.idea/
-Thumbs.db
-desktop.ini
+*.pyc
+_tts_text.txt
+*.bak*

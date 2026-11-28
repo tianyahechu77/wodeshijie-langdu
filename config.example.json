@@ -1,5 +1,5 @@
 {
-  "_说明": "复制本文件为 config.json 即可生效（程序热加载，改完保存就行）。region 为相对游戏窗口的比例（0~1）；位置不对就用 校准.bat 看实际画面再调。",
+  "_说明": "改完保存即可生效（程序会热加载）。region 为相对游戏窗口的比例：",
   "region": {
     "x1": 0.0,
     "y1": 0.0,
@@ -25,7 +25,6 @@
   "spam_window_seconds": 90,
   "spam_max_times": 2,
   "max_queue": 3,
-  "read_player_names": true,
   "min_hanzi": 2,
   "max_chars": 60,
   "ignore_keywords": [
@@ -39,5 +38,10 @@
     "出售外挂"
   ],
   "announce_start": true,
+    "exit_after_game_gone_seconds": 300,
   "log_debug": true
 }
+
+
+
+
