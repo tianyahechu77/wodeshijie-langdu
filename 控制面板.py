@@ -23,6 +23,9 @@ from urllib.parse import urlparse
 日志文件 = 基目录 / "logs" / "mchat.log"
 页面文件 = 基目录 / "控制面板.html"
 监听脚本 = 基目录 / "tools" / "WMI监听.ps1"
+跟随脚本 = 基目录 / "tools" / "跟随游戏.vbs"
+启动目录 = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+跟随落地 = 启动目录 / "跟随游戏朗读.lnk"
 跟随状态文件 = 基目录 / "tools" / "跟随启动状态.txt"
 任务名 = "MC聊天朗读_随游戏"
 端口 = 8765
@@ -91,10 +94,17 @@ def 游戏在跑() -> bool:
 
 
 def 跟随已开() -> bool:
+    if 跟随落地.exists():
+        return True
     try:
         return 跟随状态文件.read_text(encoding="utf-8").strip() == "on"
     except Exception:
         return False
+
+
+def 跟随进程在跑() -> bool:
+    out = 跑(["wmic", "process", "where", "name='wscript.exe'", "get", "commandline"])
+    return "跟随游戏朗读" in out
 
 
 def 读日志(行数=14) -> str:
@@ -105,29 +115,56 @@ def 读日志(行数=14) -> str:
         return "（暂无日志，游戏和朗读器都还没跑起来）"
 
 
-def 提权运行监听(动作: str) -> str:
-    """带 UAC 弹窗执行 WMI 监听脚本。"""
-    if os.name != "nt":
-        return "仅支持 Windows"
-    参数 = f'-NoProfile -ExecutionPolicy Bypass -File "{监听脚本}" {动作}'
-    码 = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", 参数, str(基目录), 1)
-    if 码 == 42:
-        return "你取消了管理员授权，跟随启动没有改动"
-    return "已发起管理员授权：请在弹窗里点“是”，装好后这里会显示已开启"
+def 开启跟随() -> str:
+    """在登录启动项里放一个快捷方式，指向轻量守护脚本（不需要管理员）。"""
+    try:
+        if not 跟随脚本.exists():
+            return "缺少 tools\\跟随游戏.vbs"
+        启动目录.mkdir(parents=True, exist_ok=True)
+        ps = (
+            '$w=New-Object -ComObject WScript.Shell;'
+            f'$l=$w.CreateShortcut("{跟随落地}");'
+            '$l.TargetPath="C:\\Windows\\System32\\wscript.exe";'
+            f"$l.Arguments='\"{跟随脚本}\"';"
+            f'$l.WorkingDirectory="{基目录}";'
+            '$l.Save()'
+        )
+        跑(["powershell", "-NoProfile", "-Command", ps])
+        if not 跟随进程在跑():
+            subprocess.Popen(["wscript.exe", str(跟随脚本)], **创建参数)
+        return "已开启：游戏一启动就自动朗读（守护脚本很轻，内存几 MB，几乎不占 CPU）"
+    except Exception as e:
+        return f"开启失败：{e}"
+
+
+def 关闭跟随() -> str:
+    try:
+        out = 跑(["wmic", "process", "where", "name='wscript.exe'", "get", "ProcessId,CommandLine"])
+        for line in out.splitlines():
+            if "跟随游戏朗读" in line:
+                pid = line.strip().split()[-1]
+                if pid.isdigit():
+                    跑(["taskkill", "/PID", pid, "/F"])
+        if 跟随落地.exists():
+            跟随落地.unlink()
+        return "已关闭：游戏启动不再自动带朗读"
+    except Exception as e:
+        return f"关闭失败：{e}"
 
 
 def 启动朗读():
-    跑(["schtasks", "/run", "/tn", 任务名])
-    if 朗读器进程号() is None and 主程序.exists():
-        脚本 = Path(sys.executable)
-        pyw = 脚本.with_name("pythonw.exe")
-        if not pyw.exists():
-            pyw = 脚本
-        subprocess.Popen([str(pyw), str(主程序)], cwd=str(基目录), **创建参数)
+    if 朗读器进程号() is not None:
+        return
+    if not 主程序.exists():
+        return
+    脚本 = Path(sys.executable)
+    pyw = 脚本.with_name("pythonw.exe")
+    if not pyw.exists():
+        pyw = 脚本
+    subprocess.Popen([str(pyw), str(主程序)], cwd=str(基目录), **创建参数)
 
 
 def 停止朗读():
-    跑(["schtasks", "/end", "/tn", 任务名])
     号 = 朗读器进程号()
     if 号:
         跑(["taskkill", "/PID", str(号), "/F"])
@@ -195,9 +232,9 @@ class 处理器(BaseHTTPRequestHandler):
                     试听(数据.get("text") or "我是晓晓，现在开始朗读啦。")
                     结果["提示"] = "正在试听"
                 elif 动作 == "follow_on":
-                    结果["提示"] = 提权运行监听("install")
+                    结果["提示"] = 开启跟随()
                 elif 动作 == "follow_off":
-                    结果["提示"] = 提权运行监听("uninstall")
+                    结果["提示"] = 关闭跟随()
                 else:
                     结果["ok"] = False
                     结果["提示"] = "未知动作"

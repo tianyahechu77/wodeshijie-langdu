@@ -367,6 +367,36 @@ def hanzi_count(t: str) -> int:
     return len(_HAN.findall(t))
 
 
+界面按钮词 = {
+    "全部", "确定", "确认", "取消", "关闭", "返回", "上一页", "下一页", "搜索",
+    "背包", "物品", "整理背包", "整理箱子", "排序", "装备", "卸下", "丢弃", "使用",
+    "是", "否", "更多", "设置", "退出", "继续", "开始", "分享", "详情", "购买",
+    "领取", "一键放入", "一键取出", "物品栏", "箱子", "存入", "取出", "确认放入",
+}
+
+
+罗马数字表 = {
+    "I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6,
+    "VII": 7, "VIII": 8, "IX": 9, "X": 10,
+}
+全角罗马 = {
+    "Ⅰ": "1", "Ⅱ": "2", "Ⅲ": "3", "Ⅳ": "4", "Ⅴ": "5", "Ⅵ": "6",
+    "Ⅶ": "7", "Ⅷ": "8", "Ⅸ": "9", "Ⅹ": "10",
+}
+
+
+def 罗马数字转阿拉伯(s: str) -> str:
+    """把附魔等级这类罗马数字换成阿拉伯数字：锋利 IV -> 锋利 4。"""
+    for k, v in 全角罗马.items():
+        s = s.replace(k, v)
+
+    def 换(m):
+        v = 罗马数字表.get(m.group(1), m.group(1))
+        return " " + str(v)
+
+    return re.sub(r"(?<![A-Za-z])(I{1,3}|IV|VI{0,3}|IX|X)(?![A-Za-z])", 换, s)
+
+
 def clean_ui_text(raw: str, maxlen: int = 90) -> str:
     """屏幕文字（物品/装备/属性）用：保留汉字、数字和 + % 这类符号。
 
@@ -375,12 +405,12 @@ def clean_ui_text(raw: str, maxlen: int = 90) -> str:
     """
     if not raw:
         return ""
-    s = raw.replace("\u3000", " ").replace("：", " ").replace(":", " ")
+    s = 罗马数字转阿拉伯(raw.replace("\u3000", " ").replace("：", " ").replace(":", " "))
     s = re.sub(r"(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])", "", s)
     s = re.sub(r"\s+", " ", s)
     out = []
     for ch in s:
-        if "\u4e00" <= ch <= "\u9fff" or ch.isdigit() or ch in "+%":
+        if "\u4e00" <= ch <= "\u9fff" or ch.isdigit() or ch in "+%" or ch == " ":
             out.append(ch)
         elif ch in "/｜|":
             out.append(" ")
@@ -681,36 +711,44 @@ class Speaker(threading.Thread):
         if path.exists() and path.stat().st_size > 0:
             return path
         if time.time() >= self.edge_down_until:
-            try:
-                import asyncio
-                import edge_tts
+            import asyncio
+            import edge_tts
 
-                async def go():
-                    c = edge_tts.Communicate(
-                        text, self.cfg["voice"], rate=self.cfg["rate"],
-                        volume=self.cfg["volume"], pitch=self.cfg["pitch"])
-                    await c.save(str(path))
+            async def go():
+                c = edge_tts.Communicate(
+                    text, self.cfg["voice"], rate=self.cfg["rate"],
+                    volume=self.cfg["volume"], pitch=self.cfg["pitch"])
+                await c.save(str(path))
 
-                asyncio.run(go())
-                if path.exists() and path.stat().st_size > 0:
+            for 次 in range(3):
+                try:
+                    asyncio.run(go())
+                except Exception as e:
+                    _log.warning("edge-tts 第 %d 次合成失败: %s", 次 + 1, e)
+                    time.sleep(0.8)
+                    continue
+                if path.exists() and path.stat().st_size > 2000:
                     self._TrimCache()
                     return path
-            except Exception as e:
-                _log.warning("edge-tts 合成失败（60 秒内改用系统语音）: %s", e)
-                self.edge_down_until = time.time() + 60
+                _log.warning("edge-tts 第 %d 次返回空音频", 次 + 1)
+                time.sleep(0.8)
+            _log.warning("edge-tts 连续失败，15 秒内改用系统语音")
+            self.edge_down_until = time.time() + 15
         # 兜底：Windows 系统语音（直接合成 WAV）
         return self._synth_sapi(text)
 
     def _synth_sapi(self, text: str):
         """离线兜底：System.Speech 合成 wav"""
-        wav = CACHE_DIR / (hashlib.sha1(("sapi|" + text).encode()).hexdigest()[:20] + ".wav")
+        wav = CACHE_DIR / (hashlib.sha1(("sapi2|" + text).encode()).hexdigest()[:20] + ".wav")
         if wav.exists() and wav.stat().st_size > 0:
             return wav
         script = (
             "$ErrorActionPreference='Stop';"
             "Add-Type -AssemblyName System.Speech;"
             "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
-            "$s.Rate=1;$s.Volume=100;"
+            "$v=$s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'zh-*' } | Select-Object -First 1;"
+            "if($v){$s.SelectVoice($v.VoiceInfo.Name)};"
+            "$s.Rate=-1;$s.Volume=85;"
             f"$t=[IO.File]::ReadAllText('{str(BASE / '_tts_text.txt')}',[Text.Encoding]::UTF8);"
             f"$s.SetOutputToWaveFile('{str(wav)}');$s.Speak($t);$s.Dispose()"
         )
@@ -724,6 +762,15 @@ class Speaker(threading.Thread):
         return wav if wav.exists() and wav.stat().st_size > 0 else None
 
     # ---------------- 播放 ----------------
+    def _play_gain(self) -> float:
+        """把配置里的音量（-100%..0%）换成播放增益 0.05..1.0。
+        语音本身按正常音量合成（更自然），只在播放时压低，避免发闷/破音。"""
+        try:
+            v = int(str(self.cfg.get("volume", "0%")).replace("%", ""))
+        except Exception:
+            v = 0
+        return 1.0
+
     def _play(self, audio: Path):
         if not self._ensure_mixer():
             # 没有音频设备时，交回系统播放器
@@ -737,6 +784,7 @@ class Speaker(threading.Thread):
         with self._lock:
             try:
                 pygame.mixer.music.load(str(audio))
+                pygame.mixer.music.set_volume(self._play_gain())
                 pygame.mixer.music.play()
                 while pygame.mixer.music.get_busy() and not self.stop_flag.is_set():
                     time.sleep(0.05)
@@ -748,6 +796,15 @@ class Speaker(threading.Thread):
 # --------------------------------------------------------------------------------------
 # 主引擎
 # --------------------------------------------------------------------------------------
+
+def 取鼠标位置():
+    """拿到鼠标屏幕坐标，用来判断提示框该去哪儿找。"""
+    pt = wintypes.POINT()
+    if user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return None
+
+
 class Engine:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -767,6 +824,8 @@ class Engine:
         self.ui_sig = None
         self.ui_last = 0.0
         self.ui_last_ts = 0.0
+        self.tip_last = 0.0
+        self.tip_key = ""
         self.ui_spoken: dict[str, float] = {}
 
     # ---- OCR 引擎按需加载 / 释放（游戏不在时不吃内存）----
@@ -859,6 +918,13 @@ class Engine:
         text = clean_ui_text(raw, int(cfg.get("ui_max_chars", 90)))
         if not text or hanzi_count(text) < 1:
             return None
+        是按钮 = text in 界面按钮词 or any(
+            (w in text and len(text) <= len(w) + 4) for w in 界面按钮词
+        )
+        if 是按钮:
+            if cfg.get("log_debug"):
+                _log.debug("跳过(按钮词): %s", text)
+            return None
         for kw in cfg.get("ui_ignore_keywords") or []:
             if kw and kw in text:
                 if cfg.get("log_debug"):
@@ -904,6 +970,44 @@ class Engine:
             return
         self.ui_last_ts = now
         for _y, raw in self.ocr_box_lines(box):
+            self.handle_ui_line(raw)
+
+    def tick_tip(self, now: float):
+        """鼠标跟前的提示框（物品/附魔书/装备属性）：小范围放大识别，认得清小灰字"""
+        cfg = self.cfg
+        if not cfg.get("tip_enabled", True):
+            return
+        if self._ocr is None or self.game_rect is None:
+            return
+        if (now - self.tip_last) * 1000 < float(cfg.get("tip_interval_ms", 900)):
+            return
+        self.tip_last = now
+        pos = 取鼠标位置()
+        if pos is None:
+            return
+        cx, cy = pos
+        r = self.game_rect
+        if not (r.left <= cx <= r.right and r.top <= cy <= r.bottom):
+            return
+        w = int(cfg.get("tip_w", 330))
+        h = int(cfg.get("tip_h", 190))
+        x = cx + int(cfg.get("tip_offset_x", -6))
+        y = cy + int(cfg.get("tip_offset_y", -8))
+        x = max(r.left, min(x, r.right - w))
+        y = max(r.top, min(y, r.bottom - h))
+        img = self.grabber.grab(x, y, w, h)
+        if img is None:
+            return
+        up = int(cfg.get("tip_up", 3))
+        if w * up > 1300:
+            up = max(1, 1300 // w)
+        if up > 1:
+            from PIL import Image
+            img2 = img.resize((img.width * up, img.height * up), Image.LANCZOS)
+        else:
+            img2 = img
+        boxes = self._ocr.read(img2)
+        for _y, raw in group_lines(boxes, img2.width * 1.05):
             self.handle_ui_line(raw)
 
     def read_all_screen(self):
@@ -1176,6 +1280,10 @@ def run_daemon():
                 eng.tick_ui(time.time())
             except Exception as e:
                 _log.debug("界面朗读出错: %s", e)
+            try:
+                eng.tick_tip(time.time())
+            except Exception as e:
+                _log.debug("提示框朗读出错: %s", e)
             time.sleep(float(cfg.get("scan_interval_ms", 400)) / 1000.0)
     except KeyboardInterrupt:
         pass
