@@ -1,5 +1,4 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
-start "" ".venv\Scripts\pythonw.exe" "控制面板.py"
+".venv\Scripts\python.exe" "tools\open_panel.py"
 exit

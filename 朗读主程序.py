@@ -734,9 +734,25 @@ class Speaker(threading.Thread):
         self.last_play_end = time.time()
 
     # ---------------- 合成 ----------------
+    def _params(self):
+        """把 rate/volume/pitch 收拾成 edge-tts 认的格式（必须带 + 或 -，否则合成直接报错）"""
+        def 规范(v, 单位, 默认):
+            s = str(v if v is not None else "").strip().replace(" ", "")
+            if not s:
+                return 默认
+            if s[0] not in "+-":
+                s = "+" + s
+            if not s.endswith(单位):
+                s = s + 单位
+            return s
+        return (规范(self.cfg.get("rate"), "%", "+0%"),
+                规范(self.cfg.get("volume"), "%", "+0%"),
+                规范(self.cfg.get("pitch"), "Hz", "+0Hz"))
+
     def _cache_path(self, text: str) -> Path:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        key = f"{self.cfg['voice']}|{self.cfg['rate']}|{self.cfg['volume']}|{self.cfg['pitch']}|{text}"
+        rate, volume, pitch = self._params()
+        key = f"{self.cfg['voice']}|{rate}|{volume}|{pitch}|{text}"
         h = hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
         return CACHE_DIR / f"{h}.mp3"
 
@@ -758,9 +774,10 @@ class Speaker(threading.Thread):
             import edge_tts
 
             async def go():
+                rate, volume, pitch = self._params()
                 c = edge_tts.Communicate(
-                    text, self.cfg["voice"], rate=self.cfg["rate"],
-                    volume=self.cfg["volume"], pitch=self.cfg["pitch"])
+                    text, self.cfg["voice"], rate=rate,
+                    volume=volume, pitch=pitch)
                 await c.save(str(path))
 
             for 次 in range(3):
