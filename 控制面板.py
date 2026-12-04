@@ -64,7 +64,9 @@ def 存配置(改项: dict) -> dict:
 
 def 跑(cmd) -> str:
     try:
-        结果 = subprocess.run(cmd, capture_output=True, text=True, **创建参数)
+        编码 = "gbk" if os.name == "nt" else "utf-8"
+        结果 = subprocess.run(cmd, capture_output=True, text=True,
+                            encoding=编码, errors="replace", **创建参数)
         return (结果.stdout or "") + (结果.stderr or "")
     except Exception as e:
         return f"执行失败：{e}"

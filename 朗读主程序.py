@@ -89,10 +89,22 @@ DEFAULT_CONFIG = {
     "ui_dedup_seconds": 45,
     "ui_max_chars": 90,
     "ui_hotkey": "F9",             # 按下可把整屏文字一次念出来
+    # ---- 鼠标提示框（物品 / 装备 / 附魔书属性）：整块合成一句念完整 ----
+    "tip_enabled": True,
+    "tip_interval_ms": 900,
+    "tip_w": 430,                  # 提示框截取宽（像素），要能装下多行属性
+    "tip_h": 440,                  # 提示框截取高
+    "tip_offset_x": -6,
+    "tip_offset_y": -8,
+    "tip_up": 3,                   # 放大倍数（小灰字才认得出）
+    "tip_line_chars": 120,
+    "tip_max_chars": 260,          # 一整块提示框最多念多少字
+    "tip_dedup_seconds": 20,       # 同一块提示框多久内不重复念
     "ui_ignore_keywords": [
         "首充", "资源刷新", "性能压力", "掉落物", "实体", "游玩的天数", "位置", "延迟",
         "内存", "帧率", "在线", "公告", "商城", "地皮", "公会", "排行", "决斗", "菜单",
-        "材质", "主页", "Minecraft", "战力"
+        "材质", "主页", "Minecraft", "战力",
+        "输入响应", "图形模式切换", "能见度", "超大的", "区块"
     ]
 }
 
@@ -615,19 +627,24 @@ class Speaker(threading.Thread):
         self._lock = threading.Lock()
         self.last_play_end = 0.0
 
-    def enqueue(self, text: str) -> bool:
-        maxq = int(self.cfg.get("max_queue", 3))
+    def enqueue(self, text: str, low: bool = False) -> bool:
+        """low=True 表示界面文字这类"可有可无"的内容：
+        队列一满就直接丢掉自己，绝不挤掉聊天消息。"""
+        maxq = int(self.cfg.get("max_queue", 8))
+        if low and self.q.qsize() >= maxq:
+            _log.debug("队列满，丢弃界面文字: %s", text)
+            return False
         while self.q.qsize() >= maxq:
             try:
-                dropped = self.q.get_nowait()
-                _log.info("队列满，丢弃较早消息: %s", dropped)
+                old = self.q.get_nowait()
+                _log.info("队列满，丢弃较早消息: %s", old[1] if isinstance(old, tuple) else old)
             except queue.Empty:
                 break
-        self.q.put(text)
+        self.q.put((time.time(), text, low))
         return True
 
     def say_now(self, text: str, block: bool = True):
-        self.q.put(text)
+        self.q.put((time.time(), text, False))
 
     # ---------------- 线程主体 ----------------
     def run(self):
@@ -636,10 +653,36 @@ class Speaker(threading.Thread):
         # SYSTEM 电源请求，系统因此永不进入睡眠；改为播放时才开、播完即释放。
         while not self.stop_flag.is_set():
             try:
-                text = self.q.get(timeout=0.5)
+                item = self.q.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
+                if isinstance(item, tuple):
+                    ts, text, low = item
+                else:
+                    ts, text, low = time.time(), item, False
+                lag = float(self.cfg.get("max_lag_seconds", 8))
+                if text and time.time() - ts > lag:
+                    _log.debug("过期丢弃(%d秒前): %s", int(time.time() - ts), text)
+                    continue
+                if low:
+                    # 界面文字一次可能扫出好几行：合并成一句再合成，
+                    # 既少占队列，也少一次合成，播放不再越积越多
+                    合并 = [text]
+                    while len(合并) < 4:
+                        try:
+                            下一条 = self.q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if isinstance(下一条, tuple):
+                            ts2, t2, low2 = 下一条
+                        else:
+                            ts2, t2, low2 = time.time(), 下一条, False
+                        if (not low2) or (time.time() - ts2 > lag):
+                            self.q.put(下一条)
+                            break
+                        合并.append(t2)
+                    text = "，".join([x for x in 合并 if x])
                 self._speak(text)
             except Exception as e:
                 _log.error("朗读失败: %s", e)
@@ -826,6 +869,7 @@ class Engine:
         self.ui_last_ts = 0.0
         self.tip_last = 0.0
         self.tip_key = ""
+        self.tip_spoken: dict[str, float] = {}
         self.ui_spoken: dict[str, float] = {}
 
     # ---- OCR 引擎按需加载 / 释放（游戏不在时不吃内存）----
@@ -939,9 +983,11 @@ class Engine:
         self.ui_spoken[key] = now
         for k in [k for k, v in self.ui_spoken.items() if v < now - 600]:
             self.ui_spoken.pop(k, None)
-        _log.info("朗读(屏幕): %s", text)
-        self.speaker.enqueue(text)
-        return text
+        if self.speaker.enqueue(text, low=True):
+            _log.info("朗读(屏幕): %s", text)
+            return text
+        _log.debug("跳过(界面队列满): %s", text)
+        return None
 
     def tick_ui(self, now: float):
         """背包/装备/菜单等界面文字：区域里出现新文字就念出来"""
@@ -972,6 +1018,85 @@ class Engine:
         for _y, raw in self.ocr_box_lines(box):
             self.handle_ui_line(raw)
 
+    def _read_tip_block(self, x, y, w, h, up, cx, cy, flip_y) -> list[str]:
+        """截一块鼠标附近的图，找出紧贴鼠标、行距紧凑的那一整块文字（提示框）"""
+        cfg = self.cfg
+        img = self.grabber.grab(x, y, w, h)
+        if img is None:
+            return []
+        if up > 1:
+            from PIL import Image
+            img2 = img.resize((img.width * up, img.height * up), Image.LANCZOS)
+        else:
+            img2 = img
+        boxes = self._ocr.read(img2)
+        if not boxes:
+            return []
+        rel_my = (cy - y) * up
+        rows = []
+        for b in boxes:
+            if not b[4].strip():
+                continue
+            bh = max(b[3] - b[1], 6)
+            bcy = (b[1] + b[3]) / 2.0
+            for g in rows:
+                if abs(bcy - g["cy"] / g["n"]) <= max(bh * Y_TOL, 6.0):
+                    g["items"].append(b)
+                    g["cy"] += bcy
+                    g["n"] += 1
+                    break
+            else:
+                rows.append({"cy": bcy, "n": 1, "items": [b]})
+        if not rows:
+            return []
+        rows.sort(key=lambda g: g["cy"] / g["n"])
+        # 从最贴近鼠标的那一行开始，向外收“行距紧凑”的连续块
+        if flip_y:
+            start = max(range(len(rows)),
+                        key=lambda i: max(b[3] for b in rows[i]["items"]))
+            序列 = list(reversed(rows[: start + 1]))
+        else:
+            start = min(range(len(rows)),
+                        key=lambda i: min(b[1] for b in rows[i]["items"]))
+            序列 = rows[start:]
+        first = 序列[0]
+        块 = [first]
+        prev_cy = first["cy"] / first["n"]
+        prev_h = max(first["items"][0][3] - first["items"][0][1], 6)
+        for g in 序列[1:]:
+            gcy = g["cy"] / g["n"]
+            gh = max(g["items"][0][3] - g["items"][0][1], 6)
+            if abs(gcy - prev_cy) <= max(prev_h, gh) * 1.9:   # 行距紧凑才算同一块
+                块.append(g)
+                prev_cy, prev_h = gcy, gh
+            else:
+                break
+        块.sort(key=lambda g: g["cy"] / g["n"])
+        块顶 = min(i[1] for g in 块 for i in g["items"])
+        块底 = max(i[3] for g in 块 for i in g["items"])
+        if flip_y:
+            if not (-25 <= rel_my - 块底 <= 70 * up / 3.0):
+                return []
+        else:
+            if not (-25 <= 块顶 - rel_my <= 70 * up / 3.0):
+                return []
+        行们 = []
+        for g in 块:
+            g["items"].sort(key=lambda b: b[0])
+            raw = "".join(i[4] for i in g["items"])
+            t = clean_ui_text(raw, int(cfg.get("tip_line_chars", 120)))
+            if not t or hanzi_count(t) < 1:
+                continue
+            if t in 界面按钮词 or any(
+                (w2 in t and len(t) <= len(w2) + 4) for w2 in 界面按钮词
+            ):
+                continue
+            if any(kw and kw in t for kw in (cfg.get("ui_ignore_keywords") or [])):
+                continue
+            if t not in 行们:
+                行们.append(t)
+        return 行们
+
     def tick_tip(self, now: float):
         """鼠标跟前的提示框（物品/附魔书/装备属性）：小范围放大识别，认得清小灰字"""
         cfg = self.cfg
@@ -989,26 +1114,43 @@ class Engine:
         r = self.game_rect
         if not (r.left <= cx <= r.right and r.top <= cy <= r.bottom):
             return
-        w = int(cfg.get("tip_w", 330))
-        h = int(cfg.get("tip_h", 190))
-        x = cx + int(cfg.get("tip_offset_x", -6))
-        y = cy + int(cfg.get("tip_offset_y", -8))
-        x = max(r.left, min(x, r.right - w))
-        y = max(r.top, min(y, r.bottom - h))
-        img = self.grabber.grab(x, y, w, h)
-        if img is None:
-            return
+        w = int(cfg.get("tip_w", 340))
+        h = int(cfg.get("tip_h", 400))
+        ox = int(cfg.get("tip_offset_x", 6))
+        oy = int(cfg.get("tip_offset_y", 6))
+        # 提示框可能在鼠标右下，也可能因贴边翻到左上：两种都试一次，先右下
+        pw = int(cfg.get("tip_probe_w", 240))
+        ph = int(cfg.get("tip_probe_h", 200))
         up = int(cfg.get("tip_up", 3))
         if w * up > 1300:
             up = max(1, 1300 // w)
-        if up > 1:
-            from PIL import Image
-            img2 = img.resize((img.width * up, img.height * up), Image.LANCZOS)
-        else:
-            img2 = img
-        boxes = self._ocr.read(img2)
-        for _y, raw in group_lines(boxes, img2.width * 1.05):
-            self.handle_ui_line(raw)
+        行们 = []
+        for flip_x, flip_y in ((False, False), (True, True)):
+            x = (cx - pw - ox) if flip_x else (cx + ox)
+            y = (cy - ph - oy) if flip_y else (cy + oy)
+            if flip_x:
+                x -= w - pw
+            if flip_y:
+                y -= h - ph
+            x = max(r.left, min(x, r.right - w))
+            y = max(r.top, min(y, r.bottom - h))
+            行们 = self._read_tip_block(x, y, w, h, up, cx, cy, flip_y)
+            if 行们:
+                break
+        if not 行们:
+            return
+        整句 = "，".join(行们)[: int(cfg.get("tip_max_chars", 260))]
+        key = normalize_key(整句) + "|" + str(len(整句))
+        now2 = time.time()
+        if now2 - self.tip_spoken.get(key, 0) < float(cfg.get("tip_dedup_seconds", 20)):
+            return
+        self.tip_spoken[key] = now2
+        for t in 行们:  # 同步给界面去重表，防止 tick_ui 再念一遍
+            self.ui_spoken[normalize_key(t) + "|" + str(len(t))] = now2
+        for k in [k for k, v in self.tip_spoken.items() if v < now2 - 600]:
+            self.tip_spoken.pop(k, None)
+        if self.speaker.enqueue(整句, low=False):
+            _log.info("朗读(提示框) %d行: %s", len(行们), 整句)
 
     def read_all_screen(self):
         """热键：把整屏能看到的文字一次念出来（给不识字的小孩）"""
@@ -1148,8 +1290,10 @@ class Engine:
             return None
         self.spoken[key] = now
         self._prune(now)
-        _log.info("朗读: %s", text)
-        self.speaker.enqueue(text)
+        if self.speaker.enqueue(text):
+            _log.info("朗读: %s", text)
+        else:
+            _log.info("跳过(队列满): %s", text)
         return text
 
     def _prune(self, now: float):
