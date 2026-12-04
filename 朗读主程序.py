@@ -86,7 +86,7 @@ DEFAULT_CONFIG = {
     "ui_region": {"x1": 0.22, "y1": 0.08, "x2": 0.96, "y2": 0.97},
     "ui_auto": True,               # 区域里出现新文字就自动念（悬浮看物品属性时很有用）
     "ui_auto_interval_ms": 1600,
-    "ui_dedup_seconds": 45,
+    "ui_dedup_seconds": 6,
     "ui_max_chars": 90,
     "ui_hotkey": "F9",             # 按下可把整屏文字一次念出来
     # ---- 鼠标提示框（物品 / 装备 / 附魔书属性）：整块合成一句念完整 ----
@@ -99,7 +99,7 @@ DEFAULT_CONFIG = {
     "tip_up": 3,                   # 放大倍数（小灰字才认得出）
     "tip_line_chars": 120,
     "tip_max_chars": 260,          # 一整块提示框最多念多少字
-    "tip_dedup_seconds": 20,       # 同一块提示框多久内不重复念
+    "tip_dedup_seconds": 3,        # 同一块提示框多久内不重复念（调小=会重复念，孩子听得清）
     "ui_ignore_keywords": [
         "首充", "资源刷新", "性能压力", "掉落物", "实体", "游玩的天数", "位置", "延迟",
         "内存", "帧率", "在线", "公告", "商城", "地皮", "公会", "排行", "决斗", "菜单",
