@@ -15,3 +15,4 @@ _status_crop.png
 _*.png
 
 tools/watcher.log
+run.lock
