@@ -1166,7 +1166,8 @@ class Engine:
             self.ui_spoken[normalize_key(t) + "|" + str(len(t))] = now2
         for k in [k for k, v in self.tip_spoken.items() if v < now2 - 600]:
             self.tip_spoken.pop(k, None)
-        if self.speaker.enqueue(整句, low=False):
+        # 低优先级：主城满屏飘着的玩家名/招牌不能把聊天挤掉（挤掉了听着就像“不朗读了”）
+        if self.speaker.enqueue(整句, low=True):
             _log.info("朗读(提示框) %d行: %s", len(行们), 整句)
 
     def read_all_screen(self):
@@ -1484,10 +1485,29 @@ def status():
     return 0
 
 
+def 单实例锁():
+    """同一个时间只允许一个朗读器在跑：两个实例会抢 OCR、抢声卡，
+    表现就是“读一会儿就不读了”。进程退出时锁自动释放。"""
+    if os.name != "nt":
+        return None
+    import msvcrt
+    lock_path = BASE / "run.lock"
+    f = open(lock_path, "a+b")
+    try:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        f.close()
+        return False
+    return f      # 必须一直持有引用，不能关
+
+
 def main():
     set_dpi_aware()
     args = sys.argv[1:]
     if not args:
+        lock = 单实例锁()
+        if lock is False:
+            return 0     # 已经有一个在跑，静默退出，别再添一个
         return run_daemon()
     cmd = args[0]
     cfg = load_config()

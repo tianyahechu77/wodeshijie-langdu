@@ -168,8 +168,14 @@ def 启动朗读():
 
 def 停止朗读():
     号 = 朗读器进程号()
-    if 号:
-        跑(["taskkill", "/PID", str(号), "/F"])
+    if not 号:
+        return
+    # 安全闸：PID 会被系统回收复用，万一 run.pid 里的号已经变成了别的程序
+    # （比如游戏），绝不能照着号就砍。先核对命令行确实是朗读器。
+    信息 = 跑(["wmic", "process", "where", f"ProcessId={号}", "get", "CommandLine"])
+    if "run_reader" not in 信息 and "朗读主程序" not in 信息:
+        return
+    跑(["taskkill", "/PID", str(号), "/F"])
 
 
 def 试听(文本: str):
