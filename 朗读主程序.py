@@ -780,9 +780,14 @@ class Speaker(threading.Thread):
                     volume=volume, pitch=pitch)
                 await c.save(str(path))
 
+            async def go_限时():
+                # 网络挂起时 edge-tts 能卡好几分钟，必须自己给它一个上限
+                await asyncio.wait_for(
+                    go(), timeout=float(self.cfg.get("synth_timeout_s", 12)))
+
             for 次 in range(3):
                 try:
-                    asyncio.run(go())
+                    asyncio.run(go_限时())
                 except Exception as e:
                     _log.warning("edge-tts 第 %d 次合成失败: %s", 次 + 1, e)
                     time.sleep(0.8)
@@ -843,10 +848,23 @@ class Speaker(threading.Thread):
         import pygame
         with self._lock:
             try:
+                # 声卡偶发卡住时 get_busy 会一直为真，不加时限整个朗读线程就死在这儿，
+                # 表现就是“排着队却一句也不读”。按文件大小估个时长，超了强停。
+                字节 = audio.stat().st_size if audio.exists() else 0
+                估计 = max(3.0, 字节 / 4000.0)
+                上限 = 估计 * 1.8 + 3.0
+                起 = time.time()
                 pygame.mixer.music.load(str(audio))
                 pygame.mixer.music.set_volume(self._play_gain())
                 pygame.mixer.music.play()
                 while pygame.mixer.music.get_busy() and not self.stop_flag.is_set():
+                    if time.time() - 起 > 上限:
+                        _log.warning("播放超时(%d秒)，强制停止", int(上限))
+                        try:
+                            pygame.mixer.music.stop()
+                        except Exception:
+                            pass
+                        break
                     time.sleep(0.05)
             finally:
                 # 播完必须释放：常驻输出流会让驱动持续申请电源请求，系统因此不睡眠
@@ -1437,6 +1455,14 @@ def run_daemon():
             if cfg.get("foreground_only", True) and not eng.is_foreground():
                 time.sleep(0.8)
                 continue
+            # 看门狗：朗读线程万一被异常打死，就地重启，不然会一直“只入队不出声”
+            if not eng.speaker.is_alive():
+                _log.warning("朗读线程已停止，正在重启")
+                try:
+                    eng.speaker = Speaker(cfg)
+                    eng.speaker.start()
+                except Exception as e:
+                    _log.error("重启朗读线程失败: %s", e)
             eng.tick()
             try:
                 eng.tick_ui(time.time())
