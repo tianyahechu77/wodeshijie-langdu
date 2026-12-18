@@ -14,7 +14,7 @@ import sys
 import webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import urlparse, quote, unquote
+from urllib.parse import urlparse
 
 基目录 = Path(__file__).resolve().parent
 sys.path.insert(0, str(基目录 / "tools"))
@@ -25,7 +25,6 @@ import follow  # noqa: E402  （随游戏启动的开关逻辑，和 启用/关�
 功能目录 = 基目录 / "tools"
 日志文件 = 基目录 / "logs" / "mchat.log"
 页面文件 = 基目录 / "控制面板.html"
-打赏目录 = 基目录 / "打赏"
 端口 = 8765
 无窗口 = 0x08000000
 创建参数 = {"creationflags": 无窗口} if os.name == "nt" else {}
@@ -143,23 +142,6 @@ def 停止朗读():
                 return
 
 
-打赏类型 = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-            ".gif": "image/gif", ".webp": "image/webp"}
-
-
-def 打赏列表() -> list:
-    """打赏/ 目录里的收款码图片（文件名就是显示标题，如 微信.png → 微信）。"""
-    结果 = []
-    try:
-        if 打赏目录.exists():
-            for p in sorted(打赏目录.iterdir()):
-                if p.is_file() and p.suffix.lower() in 打赏类型:
-                    结果.append({"title": p.stem, "url": "/donate_img/" + quote(p.name)})
-    except Exception:
-        pass
-    return 结果
-
-
 def 试听(文本: str):
     if not 主程序.exists():
         return
@@ -198,21 +180,6 @@ class 处理器(BaseHTTPRequestHandler):
             }
             配置["_日志"] = 读日志()
             self._发(json.dumps(配置, ensure_ascii=False).encode())
-            return
-        if u.path == "/api/donate":
-            self._发(json.dumps(打赏列表(), ensure_ascii=False).encode())
-            return
-        if u.path.startswith("/donate_img/"):
-            名 = unquote(u.path[len("/donate_img/"):])
-            if "/" in 名 or "\\" in 名 or ".." in 名:
-                self._发(b"", "text/plain", 404)
-                return
-            路径 = 打赏目录 / 名
-            类型 = 打赏类型.get(路径.suffix.lower())
-            if 类型 and 路径.is_file():
-                self._发(路径.read_bytes(), 类型)
-            else:
-                self._发(b"", "text/plain", 404)
             return
         self._发(b"{}", "application/json", 404)
 
