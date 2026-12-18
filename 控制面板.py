@@ -14,30 +14,31 @@ import sys
 import webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote, unquote
 
 基目录 = Path(__file__).resolve().parent
+sys.path.insert(0, str(基目录 / "tools"))
+import follow  # noqa: E402  （随游戏启动的开关逻辑，和 启用/关闭跟随启动.bat 共用一份）
 配置文件 = 基目录 / "config.json"
-示例配置 = 基目录 / "config.example.json"
+示例配置 = 基目录 / "配置示例.json"
 主程序 = 基目录 / "朗读主程序.py"
+功能目录 = 基目录 / "tools"
 日志文件 = 基目录 / "logs" / "mchat.log"
 页面文件 = 基目录 / "控制面板.html"
-监听脚本 = 基目录 / "tools" / "WMI监听.ps1"
-跟随脚本 = 基目录 / "tools" / "跟随游戏.vbs"
-启动目录 = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-跟随落地 = 启动目录 / "跟随游戏朗读.lnk"
-跟随状态文件 = 基目录 / "tools" / "跟随启动状态.txt"
-任务名 = "MC聊天朗读_随游戏"
+打赏目录 = 基目录 / "打赏"
 端口 = 8765
 无窗口 = 0x08000000
 创建参数 = {"creationflags": 无窗口} if os.name == "nt" else {}
 
 
 默认补充 = {
+    "volume": "-35%",
+    "rate": "-5%",
+    "pitch": "+0Hz",
     "ui_enabled": True,
     "ui_auto": True,
-    "ui_auto_interval_ms": 1600,
-    "ui_dedup_seconds": 45,
+    "ui_auto_interval_ms": 2400,
+    "ui_dedup_seconds": 6,
     "ui_max_chars": 90,
     "ui_hotkey": "F9",
     "read_player_names": True,
@@ -96,17 +97,7 @@ def 游戏在跑() -> bool:
 
 
 def 跟随已开() -> bool:
-    if 跟随落地.exists():
-        return True
-    try:
-        return 跟随状态文件.read_text(encoding="utf-8").strip() == "on"
-    except Exception:
-        return False
-
-
-def 跟随进程在跑() -> bool:
-    out = 跑(["wmic", "process", "where", "name='wscript.exe'", "get", "commandline"])
-    return "跟随游戏朗读" in out
+    return follow.跟随已开()
 
 
 def 读日志(行数=14) -> str:
@@ -118,52 +109,24 @@ def 读日志(行数=14) -> str:
 
 
 def 开启跟随() -> str:
-    """在登录启动项里放一个快捷方式，指向轻量守护脚本（不需要管理员）。"""
-    try:
-        if not 跟随脚本.exists():
-            return "缺少 tools\\跟随游戏.vbs"
-        启动目录.mkdir(parents=True, exist_ok=True)
-        ps = (
-            '$w=New-Object -ComObject WScript.Shell;'
-            f'$l=$w.CreateShortcut("{跟随落地}");'
-            '$l.TargetPath="C:\\Windows\\System32\\wscript.exe";'
-            f"$l.Arguments='\"{跟随脚本}\"';"
-            f'$l.WorkingDirectory="{基目录}";'
-            '$l.Save()'
-        )
-        跑(["powershell", "-NoProfile", "-Command", ps])
-        if not 跟随进程在跑():
-            subprocess.Popen(["wscript.exe", str(跟随脚本)], **创建参数)
-        return "已开启：游戏一启动就自动朗读（守护脚本很轻，内存几 MB，几乎不占 CPU）"
-    except Exception as e:
-        return f"开启失败：{e}"
+    return follow.开启()
 
 
 def 关闭跟随() -> str:
-    try:
-        out = 跑(["wmic", "process", "where", "name='wscript.exe'", "get", "ProcessId,CommandLine"])
-        for line in out.splitlines():
-            if "跟随游戏朗读" in line:
-                pid = line.strip().split()[-1]
-                if pid.isdigit():
-                    跑(["taskkill", "/PID", pid, "/F"])
-        if 跟随落地.exists():
-            跟随落地.unlink()
-        return "已关闭：游戏启动不再自动带朗读"
-    except Exception as e:
-        return f"关闭失败：{e}"
+    return follow.关闭()
 
 
 def 启动朗读():
     if 朗读器进程号() is not None:
         return
-    if not 主程序.exists():
+    入口 = 功能目录 / "run_reader.pyw"
+    if not 入口.exists():
         return
     脚本 = Path(sys.executable)
     pyw = 脚本.with_name("pythonw.exe")
     if not pyw.exists():
         pyw = 脚本
-    subprocess.Popen([str(pyw), str(主程序)], cwd=str(基目录), **创建参数)
+    subprocess.Popen([str(pyw), str(入口)], cwd=str(基目录), **创建参数)
 
 
 def 停止朗读():
@@ -172,10 +135,29 @@ def 停止朗读():
         return
     # 安全闸：PID 会被系统回收复用，万一 run.pid 里的号已经变成了别的程序
     # （比如游戏），绝不能照着号就砍。先核对命令行确实是朗读器。
-    信息 = 跑(["wmic", "process", "where", f"ProcessId={号}", "get", "CommandLine"])
-    if "run_reader" not in 信息 and "朗读主程序" not in 信息:
-        return
-    跑(["taskkill", "/PID", str(号), "/F"])
+    for 名字 in ("pythonw.exe", "python.exe"):
+        for pid, 命令 in follow.进程列表(名字):
+            if pid == 号:
+                if "run_reader" in 命令 or "朗读主程序" in 命令:
+                    跑(["taskkill", "/PID", str(号), "/F"])
+                return
+
+
+打赏类型 = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".gif": "image/gif", ".webp": "image/webp"}
+
+
+def 打赏列表() -> list:
+    """打赏/ 目录里的收款码图片（文件名就是显示标题，如 微信.png → 微信）。"""
+    结果 = []
+    try:
+        if 打赏目录.exists():
+            for p in sorted(打赏目录.iterdir()):
+                if p.is_file() and p.suffix.lower() in 打赏类型:
+                    结果.append({"title": p.stem, "url": "/donate_img/" + quote(p.name)})
+    except Exception:
+        pass
+    return 结果
 
 
 def 试听(文本: str):
@@ -212,11 +194,25 @@ class 处理器(BaseHTTPRequestHandler):
                 "朗读器": 朗读器进程号() is not None,
                 "游戏": 游戏在跑(),
                 "跟随启动": 跟随已开(),
-                "任务存在": 任务名 in 跑(["schtasks", "/query", "/tn", 任务名, "/fo", "LIST"]),
                 "目录": str(基目录),
             }
             配置["_日志"] = 读日志()
             self._发(json.dumps(配置, ensure_ascii=False).encode())
+            return
+        if u.path == "/api/donate":
+            self._发(json.dumps(打赏列表(), ensure_ascii=False).encode())
+            return
+        if u.path.startswith("/donate_img/"):
+            名 = unquote(u.path[len("/donate_img/"):])
+            if "/" in 名 or "\\" in 名 or ".." in 名:
+                self._发(b"", "text/plain", 404)
+                return
+            路径 = 打赏目录 / 名
+            类型 = 打赏类型.get(路径.suffix.lower())
+            if 类型 and 路径.is_file():
+                self._发(路径.read_bytes(), 类型)
+            else:
+                self._发(b"", "text/plain", 404)
             return
         self._发(b"{}", "application/json", 404)
 

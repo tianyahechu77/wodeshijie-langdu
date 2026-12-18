@@ -54,11 +54,9 @@ if 口:
     开浏览器(f"http://127.0.0.1:{口}/")
     sys.exit(0)
 
-脚本 = 基目录 / ".venv" / "Scripts" / "pythonw.exe"
+脚本 = Path(sys.executable).with_name("pythonw.exe")
 if not 脚本.exists():
-    脚本 = 基目录 / ".venv" / "Scripts" / "python.exe"
-if not 脚本.exists():
-    sys.exit(2)
+    脚本 = Path(sys.executable)
 
 subprocess.Popen([str(脚本), str(基目录 / "控制面板.py")],
                  cwd=str(基目录), creationflags=无窗口)

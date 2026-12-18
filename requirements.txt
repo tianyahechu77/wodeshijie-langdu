@@ -1,0 +1,8 @@
+# MC 聊天朗读 · 必需依赖（Windows 64 位，Python 3.9+）
+# 一般不用手动装：双击「一键安装.bat」会自动建 .venv 并装好下面这些。
+edge-tts>=6.1
+pygame>=2.1
+rapidocr-onnxruntime>=1.2.3
+onnxruntime>=1.15
+numpy
+pillow>=9

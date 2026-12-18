@@ -1,9 +1,0 @@
-edge-tts>=6.1
-pygame>=2.1
-rapidocr-onnxruntime>=1.2.3
-onnxruntime>=1.15
-numpy
-pillow>=9
-pycaw>=20240210
-comtypes>=1.2
-

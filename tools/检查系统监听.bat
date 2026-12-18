@@ -1,4 +1,0 @@
-@echo off
-chcp 65001 >nul
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0WMI监听.ps1" check
-pause

@@ -63,23 +63,26 @@ DEFAULT_CONFIG = {
     "game_exe": "Minecraft.Windows.exe",
     "voice": "zh-CN-XiaoxiaoNeural",
     "rate": "-5%",
-    "volume": "-25%",
+    "volume": "-35%",
     "pitch": "+0Hz",
     "min_utter_gap_ms": 250,
     "dedup_seconds": 8,
     "seen_ttl_seconds": 16,
     "spam_window_seconds": 90,
     "spam_max_times": 2,
-    "max_queue": 3,
+    "max_queue": 8,
+    "max_lag_seconds": 8,           # 排队超过这么多秒还没念的就作废，保证念的是最新的
     "read_player_names": True,  # 名字里的英文/数字照样读出来
     "min_hanzi": 2,
     "max_chars": 60,
     "ignore_keywords": [
-        "服务器公告", "网络延迟", "检测到", "禁止外挂", "加群", "充值", "代练", "出售外挂"
+        "游玩的天数", "位置", "服务器公告", "网络延迟", "检测到", "禁止外挂", "加群", "充值", "代练", "出售外挂"
     ],
     "announce_start": True,
     "exit_after_game_gone_seconds": 180,
     "log_debug": True,
+    "synth_timeout_s": 12,          # 单句语音合成最多等多少秒
+    "ocr_retry_seconds": 60,        # OCR 引擎加载失败后隔多久重试（多数是内存不足）
 
     # ---- 屏幕文字朗读（装备、物品属性、菜单等；给不识字的小孩用）----
     "ui_enabled": True,
@@ -896,6 +899,7 @@ class Engine:
         self.spam: dict[str, list] = {}
         self.last_sig = None
         self.last_ocr_ts = 0.0
+        self._ocr_retry_ts = 0.0
         self.game_pid = 0
         self.game_rect = None
         # 屏幕文字（装备/属性/菜单）朗读状态
@@ -910,7 +914,15 @@ class Engine:
     # ---- OCR 引擎按需加载 / 释放（游戏不在时不吃内存）----
     def ensure_ocr(self):
         if self._ocr is None:
-            self._ocr = OCR(self._ocr_backend)
+            ocr = OCR(self._ocr_backend)
+            if ocr.backend is None:
+                # 常见原因：可用内存/页面文件不足，numpy 或模型加载失败。
+                # 不能就此认定“以后都用不了”，否则会出现“进程在跑但一直不出声”的哑状态。
+                self._ocr_retry_ts = time.time() + float(self.cfg.get("ocr_retry_seconds", 60))
+                _log.warning("OCR 加载失败，约 %d 秒后重试（多半是内存不足，可先关掉占内存的其它程序）",
+                             int(self.cfg.get("ocr_retry_seconds", 60)))
+                return None
+            self._ocr = ocr
         return self._ocr
 
     def release_ocr(self):
@@ -1199,6 +1211,8 @@ class Engine:
                 self.ensure_ocr()
             except Exception:
                 return
+            if self._ocr is None:
+                return
         lines = self.ocr_box_lines(self.region_box({"x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0}))
         texts = []
         for _y, raw in lines:
@@ -1438,14 +1452,14 @@ def run_daemon():
                 _log.info("检测到游戏进程 pid=%s，开始跟随", eng.game_pid)
                 in_game = True
             # 预热 OCR 引擎（后台线程，避免第一条消息撞上模型加载）
-            if eng._ocr is None and not getattr(eng, "_preloading", False):
+            if eng._ocr is None and not getattr(eng, "_preloading", False) and time.time() >= getattr(eng, "_ocr_retry_ts", 0.0):
                 eng._preloading = True
 
                 def _preload():
                     lower_thread_priority()
                     try:
-                        eng.ensure_ocr()
-                        _log.info("OCR 引擎预热完成")
+                        if eng.ensure_ocr() is not None:
+                            _log.info("OCR 引擎预热完成")
                     except Exception as e:
                         _log.error("预热 OCR 失败: %s", e)
                     finally:

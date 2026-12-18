@@ -1,5 +1,7 @@
 @echo off
+call "%~dp0find_python.bat"
+if errorlevel 1 exit /b 1
 pushd "%~dp0.."
-start "" ".venv\Scripts\pythonw.exe" "tools\run_reader.pyw"
+start "" "%PYW%" "tools\run_reader.pyw"
 popd
-exit
+exit /b 0

@@ -1,4 +1,8 @@
 @echo off
-cd /d "%~dp0"
-".venv\Scripts\python.exe" "tools\open_panel.py"
-exit
+call "%~dp0tools\find_python.bat"
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
+"%PYEXE%" "%~dp0tools\open_panel.py"
+exit /b 0

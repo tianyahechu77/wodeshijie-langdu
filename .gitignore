@@ -1,5 +1,4 @@
 config.json
-跟游戏启动.vbs
 runtime_path.txt
 run.pid
 logs/
@@ -16,3 +15,4 @@ _*.png
 
 tools/watcher.log
 run.lock
+.venv/

@@ -1,6 +1,8 @@
 @echo off
-chcp 65001 >nul
-cd /d "%~dp0"
-python "%~dp0朗读主程序.py" --status
+call "%~dp0tools\find_python.bat"
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
+"%PYEXE%" "%~dp0tools\launcher.py" status
 pause
-
