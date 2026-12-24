@@ -412,6 +412,154 @@ def 罗马数字转阿拉伯(s: str) -> str:
     return re.sub(r"(?<![A-Za-z])(I{1,3}|IV|VI{0,3}|IX|X)(?![A-Za-z])", 换, s)
 
 
+# 提示框行末的等级：罗马数字经常被 OCR 认成 l / 1 / | / 小写 i 等
+_等级尾正则 = re.compile(
+    r"(?<=[\u4e00-\u9fff])[ \t]*"
+    r"([0-9Il|｜丨iIvVxXⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]{1,6})[ \t.。]*$"
+)
+
+
+def 等级归一(tok: str):
+    """把单独的等级记号（含 OCR 常见误认）转成数字字符串，认不出返回 None。"""
+    tok = (tok or "").strip(" \t.。,，、:：")
+    if not tok:
+        return None
+    for k, v in 全角罗马.items():
+        tok = tok.replace(k, v)
+    if tok.isdigit():
+        # 纯 1 串多半是 I/II/III/IIII 被认成了 1/11/111/1111
+        if set(tok) == {"1"} and 1 <= len(tok) <= 4:
+            return str(len(tok))
+        return tok if len(tok) <= 4 else None
+    norm = tok
+    for ch in ("l", "|", "｜", "丨", "i"):
+        norm = norm.replace(ch, "I")
+    norm = norm.replace("!", "I").replace("1", "I")
+    norm = norm.replace("v", "V").replace("x", "X")
+    if norm in 罗马数字表:
+        return str(罗马数字表[norm])
+    if norm == "IIII":
+        return "4"
+    return None
+
+
+def clean_tip_line(raw: str, maxlen: int = 120) -> str:
+    """提示框/界面行：先把行末罗马等级转成阿拉伯数字，再走普通清洗。
+
+    先处理行末等级是为了抢在 clean_ui_text 之前把 'l' / '1' / '|' 这类
+    OCR 误认形态纠正回来（普通清洗会直接把字母丢掉，只剩附魔名）。
+    """
+    if not raw:
+        return ""
+    s = raw.replace("\u3000", " ").replace("：", " ").replace(":", " ").strip()
+    m = _等级尾正则.search(s)
+    if m:
+        lv = 等级归一(m.group(1))
+        if lv is not None:
+            s = s[:m.start()].rstrip() + " " + lv
+    return clean_ui_text(s, maxlen)
+
+
+def _列连续段(v):
+    out = []
+    st = None
+    for i, b in enumerate(v):
+        if b and st is None:
+            st = i
+        if not b and st is not None:
+            out.append((st, i - 1))
+            st = None
+    if st is not None:
+        out.append((st, len(v) - 1))
+    return out
+
+
+def _罗马字形类别(sub):
+    """按 Minecraft 像素字的形状认 I / V / X 三种字形。"""
+    h, w = sub.shape
+    if h <= 0 or w <= 0:
+        return None
+    ratio = w / float(h)
+    # I：上下两条横杠、中间一根竖杠（普通竖线/汉字偏旁没有上下横杠）
+    if 0.22 <= ratio <= 0.65:
+        top = sub[:max(1, int(round(h * 0.20))), :]
+        bot = sub[int(round(h * 0.80)):, :]
+        mid = sub[int(round(h * 0.35)):int(round(h * 0.65)), :]
+        tc = (top.sum(axis=0) > 0).mean() if top.size else 0.0
+        bc = (bot.sum(axis=0) > 0).mean() if bot.size else 0.0
+        mc = (mid.sum(axis=0) > 0).mean() if mid.size else 0.0
+        if tc >= 0.72 and bc >= 0.72 and mc <= 0.62:
+            return "I"
+    # V：上面两笔分开、下面并成一笔；X 上下都是分开的
+    if 0.50 <= ratio <= 1.20:
+        top = sub[:max(1, int(round(h * 0.30))), :]
+        bot = sub[int(round(h * 0.70)):, :]
+        rt = _列连续段((top.sum(axis=0) > 0).tolist())
+        rb = _列连续段((bot.sum(axis=0) > 0).tolist())
+        if len(rt) >= 2 and len(rb) == 1:
+            return "V"
+        if len(rt) >= 2 and len(rb) >= 2:
+            return "X"
+    return None
+
+
+def 视觉尾罗马(img2, left, top, right, bottom, up: int = 3):
+    """从行尾像素形状认罗马等级（只返回 1~10，认不出返回 None）。
+
+    RapidOCR 的检测模型经常漏掉细细的 I / II / III，识别模型也会把 IV 认成 I、
+    把 V 直接吞掉；但 Minecraft 像素字的 I/V 形状很固定，按字形兜底最稳。
+    """
+    try:
+        import numpy as np
+        import cv2
+    except Exception:
+        return None
+    W, H = img2.size
+    row_h = max(1.0, float(bottom) - float(top))
+    pad = max(3, int(row_h * 0.12))
+    x0 = max(0, int(left) - pad)
+    x1 = min(W, int(right) + int(55 * up))
+    y0 = max(0, int(top) - pad)
+    y1 = min(H, int(bottom) + pad)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    gray = np.array(img2.crop((x0, y0, x1, y1)).convert("L"))
+    if gray.size == 0:
+        return None
+    lo, hi = float(np.percentile(gray, 20)), float(np.percentile(gray, 98))
+    if hi - lo < 35:
+        return None
+    thr = lo + max(30.0, (hi - lo) * 0.45)
+    mask = (gray >= thr).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    comps = []
+    for j in range(1, n):
+        x, y, w, h, area = (int(stats[j, k]) for k in range(5))
+        if area < max(12, row_h * row_h * 0.025):
+            continue
+        if h < row_h * 0.40 or h > row_h * 1.35:
+            continue
+        comps.append((x, y, w, h, j))
+    if not comps:
+        return None
+    comps.sort(key=lambda c: c[0])
+    seq = []
+    prev_x = None
+    for x, y, w, h, j in reversed(comps):
+        sub = (lab[y:y + h, x:x + w] == j)
+        k = _罗马字形类别(sub)
+        if not k:
+            break
+        if prev_x is not None and prev_x - (x + w) > max(8, row_h * 0.5):
+            break
+        seq.insert(0, k)
+        prev_x = x
+        if len(seq) >= 5:
+            break
+    s = "".join(seq)
+    return 罗马数字表.get(s)
+
+
 def clean_ui_text(raw: str, maxlen: int = 90) -> str:
     """屏幕文字（物品/装备/属性）用：保留汉字、数字和 + % 这类符号。
 
@@ -537,6 +685,30 @@ class OCR:
         if self.backend == "win":
             return self._win(img)
         return []
+
+    def read_lines(self, imgs) -> list[tuple[str, float]]:
+        """对已经切好的单行图只跑识别模型（不跑检测）。
+
+        提示框里的附魔等级字很小，检测模型经常把罗马数字漏掉或单独切出去；
+        整行裁出来直接识别，就能把名字和等级一起读出来。
+        """
+        if not imgs:
+            return []
+        if self.backend == "rapid" and self.rapid is not None:
+            import numpy as np
+            arrs = [np.array(im.convert("RGB"))[:, :, ::-1].copy() for im in imgs]
+            try:
+                rec_res, _ = self.rapid.text_recognizer(arrs)
+                return [(str(t), float(s)) for t, s in rec_res]
+            except Exception as e:
+                _log.warning("行识别失败: %s", e)
+                return []
+        out = []
+        for im in imgs:
+            boxes = self.read(im)
+            txt = "".join(b[4] for b in sorted(boxes, key=lambda b: b[0]))
+            out.append((txt, 1.0 if txt else 0.0))
+        return out
 
     # ---- RapidOCR ----
     def _rapid(self, img):
@@ -1006,7 +1178,7 @@ class Engine:
 
     def handle_ui_line(self, raw: str, force: bool = False) -> str | None:
         cfg = self.cfg
-        text = clean_ui_text(raw, int(cfg.get("ui_max_chars", 90)))
+        text = clean_tip_line(raw, int(cfg.get("ui_max_chars", 90)))
         if not text or hanzi_count(text) < 1:
             return None
         是按钮 = text in 界面按钮词 or any(
@@ -1128,11 +1300,78 @@ class Engine:
             if not (-25 <= 块顶 - rel_my <= 70 * up / 3.0):
                 return []
         行们 = []
+        行信息 = []
+        裁剪图 = []
         for g in 块:
             g["items"].sort(key=lambda b: b[0])
             raw = "".join(i[4] for i in g["items"])
-            t = clean_ui_text(raw, int(cfg.get("tip_line_chars", 120)))
-            if not t or hanzi_count(t) < 1:
+            left = min(i[0] for i in g["items"])
+            top = min(i[1] for i in g["items"])
+            right = max(i[2] for i in g["items"])
+            bottom = max(i[3] for i in g["items"])
+            # 整行裁出来（右侧多留一点，给被检测漏掉的罗马等级），只跑识别模型再认一遍
+            pad_y = max(2, int(3 * up))
+            pad_l = max(2, int(4 * up))
+            pad_r = max(4, int(60 * up))
+            x0 = max(0, int(left) - pad_l)
+            y0 = max(0, int(top) - pad_y)
+            x1 = min(img2.width, int(right) + pad_r)
+            y1 = min(img2.height, int(bottom) + pad_y)
+            裁剪图.append(img2.crop((x0, y0, x1, y1)))
+            行信息.append((raw, (left, top, right, bottom)))
+        二次 = self._ocr.read_lines(裁剪图)
+
+        def 有数字尾(s: str) -> bool:
+            return bool(re.search(r"\d+$", s or ""))
+
+        maxlen = int(cfg.get("tip_line_chars", 120))
+        候选 = []
+        for idx, (raw, bbox) in enumerate(行信息):
+            t1 = clean_tip_line(raw, maxlen)
+            t2 = ""
+            if idx < len(二次):
+                rt, sc = 二次[idx]
+                if sc >= 0.25:
+                    t2 = clean_tip_line(rt, maxlen)
+            v = 视觉尾罗马(img2, bbox[0], bbox[1], bbox[2], bbox[3], up)
+            t = t1
+            if t2 and t2 != t1:
+                k1, k2 = normalize_key(t1), normalize_key(t2)
+                if not t1:
+                    t = t2
+                elif k2 and k1 == k2:
+                    if v is not None:
+                        # 名字一致：取更完整的一版，等级统一交给视觉字形判定
+                        if len(t2) >= len(t1) or 有数字尾(t2):
+                            t = t2
+                    elif not 有数字尾(t2) and not 有数字尾(t1) and len(t2) > len(t1):
+                        t = t2
+                elif k2 and k2 in k1:
+                    # 二次识别的中文更干净（比如把罗马数字误认成的“川”去掉了）
+                    if v is not None or (not 有数字尾(t2) and hanzi_count(t2) <= hanzi_count(t1)):
+                        t = t2
+                elif hanzi_count(t2) > hanzi_count(t1) and not 有数字尾(t2):
+                    t = t2
+            if v is not None and hanzi_count(t) >= 1:
+                base = re.sub(r"\s*\d+$", "", t).strip()
+                t = (base + " " + str(v)).strip()
+            候选.append((t, raw, v))
+
+        待定等级 = None
+        for t, raw, v in 候选:
+            if not t:
+                continue
+            if hanzi_count(t) < 1:
+                # 等级被单独切成了一行：拼回上一行（或留给下一行）
+                raw_tok = raw.strip(" \t.。,，:：")
+                lv = 等级归一(raw_tok) or 等级归一(t)
+                if lv is None and v is not None:
+                    lv = str(v)
+                if lv:
+                    if 行们 and not 有数字尾(行们[-1]):
+                        行们[-1] = (行们[-1] + " " + lv).strip()
+                    else:
+                        待定等级 = lv
                 continue
             if t in 界面按钮词 or any(
                 (w2 in t and len(t) <= len(w2) + 4) for w2 in 界面按钮词
@@ -1140,6 +1379,10 @@ class Engine:
                 continue
             if any(kw and kw in t for kw in (cfg.get("ui_ignore_keywords") or [])):
                 continue
+            if 待定等级 and not 有数字尾(t):
+                t = (t + " " + 待定等级).strip()
+            if 待定等级:
+                待定等级 = None
             if t not in 行们:
                 行们.append(t)
         return 行们
@@ -1216,7 +1459,7 @@ class Engine:
         lines = self.ocr_box_lines(self.region_box({"x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0}))
         texts = []
         for _y, raw in lines:
-            t = clean_ui_text(raw)
+            t = clean_tip_line(raw)
             if not t or hanzi_count(t) < 1:
                 continue
             if any(kw and kw in t for kw in (self.cfg.get("ui_ignore_keywords") or [])):
